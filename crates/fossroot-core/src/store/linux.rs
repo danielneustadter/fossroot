@@ -28,6 +28,8 @@ use crate::{Error, Result};
 #[derive(Default)]
 pub struct LinuxStore {
     dirty: std::cell::Cell<bool>,
+    /// At least one anchor was deleted since the last rebuild (needs `--fresh`).
+    removed: std::cell::Cell<bool>,
 }
 
 impl Drop for LinuxStore {
@@ -44,6 +46,12 @@ struct Layout {
     anchor_dir: PathBuf,
     update_cmd: &'static str,
     update_args: &'static [&'static str],
+    /// Arguments for a full rebuild after anchors were *removed*. Debian's
+    /// `update-ca-certificates` only prunes orphaned `/etc/ssl/certs`
+    /// symlinks and re-runs `openssl rehash` when its own add/remove counters
+    /// are non-zero, which a deleted local anchor never triggers — `--fresh`
+    /// clears and rebuilds everything. `update-ca-trust extract` always does.
+    fresh_args: &'static [&'static str],
 }
 
 fn detect_layout() -> Result<Layout> {
@@ -54,6 +62,7 @@ fn detect_layout() -> Result<Layout> {
             anchor_dir: rhel.to_path_buf(),
             update_cmd: "update-ca-trust",
             update_args: &["extract"],
+            fresh_args: &["extract"],
         });
     }
     // Debian / Ubuntu family.
@@ -63,6 +72,7 @@ fn detect_layout() -> Result<Layout> {
             anchor_dir: debian.to_path_buf(),
             update_cmd: "update-ca-certificates",
             update_args: &[],
+            fresh_args: &["--fresh"],
         });
     }
     Err(Error::Store(
@@ -81,9 +91,14 @@ fn is_fossroot_anchor(name: &str) -> bool {
     name.starts_with("fossroot-") && name.ends_with(".crt")
 }
 
-fn run_update(layout: &Layout) -> Result<()> {
+fn run_update(layout: &Layout, fresh: bool) -> Result<()> {
+    let args = if fresh {
+        layout.fresh_args
+    } else {
+        layout.update_args
+    };
     let out = Command::new(layout.update_cmd)
-        .args(layout.update_args)
+        .args(args)
         .output()
         .map_err(|e| Error::Store(format!("failed to run {}: {e}", layout.update_cmd)))?;
     if !out.status.success() {
@@ -151,6 +166,7 @@ impl TrustStore for LinuxStore {
         std::fs::remove_file(&path)
             .map_err(|e| Error::Store(format!("removing {}: {e}", path.display())))?;
         self.dirty.set(true);
+        self.removed.set(true);
         Ok(true)
     }
 
@@ -158,8 +174,9 @@ impl TrustStore for LinuxStore {
         if !self.dirty.get() {
             return Ok(());
         }
-        run_update(&detect_layout()?)?;
+        run_update(&detect_layout()?, self.removed.get())?;
         self.dirty.set(false);
+        self.removed.set(false);
         Ok(())
     }
 
