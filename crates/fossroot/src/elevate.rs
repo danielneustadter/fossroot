@@ -35,6 +35,7 @@ pub const fn can_run_elevated_cli() -> bool {
 ///
 /// Inside an AppImage `current_exe` points into a per-user FUSE mount that a
 /// root process cannot read, so prefer the `APPIMAGE` path the runtime exports.
+#[cfg(unix)]
 fn self_path() -> Result<std::path::PathBuf, String> {
     if let Some(appimage) = std::env::var_os("APPIMAGE") {
         return Ok(appimage.into());
