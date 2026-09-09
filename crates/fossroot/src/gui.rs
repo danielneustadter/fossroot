@@ -1,12 +1,22 @@
 //! Fossroot GUI (egui/eframe). Same core as the CLI: verify first, show a full
 //! diff, change nothing without an explicit click.
+//!
+//! The layout adapts to the platform's trust-store model reported by
+//! [`fossroot_core::platform_info`]: Windows and macOS get a per-user card and
+//! a machine-wide card; Linux, which has a single system-wide store, gets one.
 
 use std::sync::mpsc::{channel, Receiver, Sender};
 
 use eframe::egui::{self, Color32, RichText};
 use egui_extras::{Column, TableBuilder};
 use fossroot_core::store::{platform, Location, StoreKind, SystemStore, TrustStore};
-use fossroot_core::{diff, Bundle, CertStatus, DiffReport, Group};
+use fossroot_core::{diff, is_elevated, platform_info, Bundle, CertStatus, DiffReport, Group};
+
+use crate::elevate;
+
+const GREEN: Color32 = Color32::from_rgb(0x2e, 0x9e, 0x5b);
+const AMBER: Color32 = Color32::from_rgb(0xd9, 0x77, 0x06);
+const RED: Color32 = Color32::from_rgb(0xcc, 0x33, 0x33);
 
 pub fn run() -> eframe::Result {
     let options = eframe::NativeOptions {
@@ -45,6 +55,15 @@ struct Data {
     machine: DiffReport,
 }
 
+impl Data {
+    fn report(&self, location: Location) -> &DiffReport {
+        match location {
+            Location::CurrentUser => &self.user,
+            Location::LocalMachine => &self.machine,
+        }
+    }
+}
+
 enum Msg {
     // Boxed: Data is large, so keep the enum variants uniform in size.
     Loaded(Box<Result<Data, String>>),
@@ -60,13 +79,21 @@ enum State {
     Failed(String),
 }
 
+/// A pending privileged/destructive action awaiting the user's click.
+#[derive(Clone, Copy)]
+enum Action {
+    Reload,
+    Install(Location),
+    AskRemove(Location),
+}
+
 struct App {
     state: State,
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
     busy: bool,
     last_action: Option<Result<String, String>>,
-    confirm_remove: bool,
+    confirm_remove: Option<Location>,
     show_certs: bool,
     group: Group,
 }
@@ -100,12 +127,11 @@ fn load_data(group: Group) -> Result<Data, String> {
     })
 }
 
+/// In-process install: used for the per-user store, and for the machine store
+/// when this process is already elevated (Windows relaunched via UAC, or root).
 fn apply_install(group: Group, location: Location) -> Result<String, String> {
     let data = load_data(group)?;
-    let report = match location {
-        Location::CurrentUser => &data.user,
-        Location::LocalMachine => &data.machine,
-    };
+    let report = data.report(location);
     let store = platform();
     let mut added = 0usize;
     for e in report
@@ -124,15 +150,13 @@ fn apply_install(group: Group, location: Location) -> Result<String, String> {
             .map_err(|e| e.to_string())?;
         added += 1;
     }
+    store.commit().map_err(|e| e.to_string())?;
     Ok(format!("Installed {added} certificates"))
 }
 
 fn apply_remove(group: Group, location: Location) -> Result<String, String> {
     let data = load_data(group)?;
-    let report = match location {
-        Location::CurrentUser => &data.user,
-        Location::LocalMachine => &data.machine,
-    };
+    let report = data.report(location);
     let store = platform();
     let mut removed = 0usize;
     for e in report
@@ -153,7 +177,38 @@ fn apply_remove(group: Group, location: Location) -> Result<String, String> {
             removed += 1;
         }
     }
+    store.commit().map_err(|e| e.to_string())?;
     Ok(format!("Removed {removed} certificates"))
+}
+
+/// Machine-store writes from a non-elevated GUI go through the CLI under the
+/// platform's native authorization prompt (macOS/Linux).
+fn apply_install_elevated(group: Group, _location: Location) -> Result<String, String> {
+    elevate::run_elevated_cli(&elevate::cli_args(group, "install"))
+}
+
+fn apply_remove_elevated(group: Group, _location: Location) -> Result<String, String> {
+    elevate::run_elevated_cli(&elevate::cli_args(group, "remove"))
+}
+
+/// Whether a write to `location` needs the out-of-process elevated path.
+fn needs_elevated_cli(location: Location) -> bool {
+    let needs_root = location == Location::LocalMachine || !platform_info().has_user_store;
+    needs_root && !is_elevated()
+}
+
+/// Whether a write to `location` can be performed at all from this process on
+/// this platform (directly, or via the native prompt).
+fn can_write(location: Location) -> bool {
+    !needs_elevated_cli(location) || elevate::can_run_elevated_cli()
+}
+
+fn location_name(location: Location) -> &'static str {
+    let info = platform_info();
+    match location {
+        Location::CurrentUser => info.user_store_name,
+        Location::LocalMachine => info.machine_store_name,
+    }
 }
 
 impl App {
@@ -165,7 +220,7 @@ impl App {
             rx,
             busy: false,
             last_action: None,
-            confirm_remove: false,
+            confirm_remove: None,
             show_certs: true,
             group: Group::Dod,
         };
@@ -186,6 +241,7 @@ impl App {
         location: Location,
     ) {
         self.busy = true;
+        self.last_action = None;
         let (tx, group) = (self.tx.clone(), self.group);
         std::thread::spawn(move || {
             let result = f(group, location);
@@ -193,12 +249,28 @@ impl App {
             let _ = tx.send(Msg::Loaded(Box::new(load_data(group))));
         });
     }
+
+    fn install(&mut self, location: Location) {
+        if needs_elevated_cli(location) {
+            self.spawn_apply(apply_install_elevated, location);
+        } else {
+            self.spawn_apply(apply_install, location);
+        }
+    }
+
+    fn remove(&mut self, location: Location) {
+        if needs_elevated_cli(location) {
+            self.spawn_apply(apply_remove_elevated, location);
+        } else {
+            self.spawn_apply(apply_remove, location);
+        }
+    }
 }
 
 fn status_chip(ui: &mut egui::Ui, status: CertStatus) {
     let (text, color) = match status {
-        CertStatus::Installed => ("installed", Color32::from_rgb(0x2e, 0x9e, 0x5b)),
-        CertStatus::Missing => ("missing", Color32::from_rgb(0xd9, 0x77, 0x06)),
+        CertStatus::Installed => ("installed", GREEN),
+        CertStatus::Missing => ("missing", AMBER),
         CertStatus::Expired => ("expired", Color32::GRAY),
     };
     ui.label(RichText::new(text).color(color).monospace());
@@ -212,11 +284,7 @@ fn summary_card(ui: &mut egui::Ui, title: &str, report: &DiffReport) {
             ui.label(
                 RichText::new(format!("{}/{}", report.installed, usable))
                     .size(26.0)
-                    .color(if report.missing == 0 {
-                        Color32::from_rgb(0x2e, 0x9e, 0x5b)
-                    } else {
-                        Color32::from_rgb(0xd9, 0x77, 0x06)
-                    }),
+                    .color(if report.missing == 0 { GREEN } else { AMBER }),
             );
             let mut sub = format!("{} missing", report.missing);
             if !report.stale.is_empty() {
@@ -225,6 +293,29 @@ fn summary_card(ui: &mut egui::Ui, title: &str, report: &DiffReport) {
             ui.label(RichText::new(sub).weak());
         });
     });
+}
+
+/// Hover text explaining what clicking "Install → <store>" will do here.
+fn install_hint(location: Location) -> String {
+    let info = platform_info();
+    match (location, info.has_user_store) {
+        (Location::CurrentUser, true) if cfg!(windows) => {
+            "No admin needed. Windows will ask you to confirm each new root certificate.".into()
+        }
+        (Location::CurrentUser, true) => {
+            format!(
+                "No admin needed. Installs into your {}.",
+                info.user_store_name
+            )
+        }
+        _ if is_elevated() => format!("Installs into the {}.", info.machine_store_name),
+        _ if elevate::can_run_elevated_cli() => format!(
+            "Requires administrator: {} will ask for your password, then run \
+             'fossroot install --machine'.",
+            info.os
+        ),
+        _ => "Requires administrator — use 'Relaunch as admin'.".into(),
+    }
 }
 
 impl eframe::App for App {
@@ -244,6 +335,8 @@ impl eframe::App for App {
         if matches!(self.state, State::Loading) || self.busy {
             ctx.request_repaint_after(std::time::Duration::from_millis(120));
         }
+
+        let info = platform_info();
 
         egui::TopBottomPanel::top("header").show(ctx, |ui| {
             ui.add_space(6.0);
@@ -281,14 +374,40 @@ impl eframe::App for App {
             ui.add_space(6.0);
         });
 
+        egui::TopBottomPanel::bottom("footer").show(ctx, |ui| {
+            ui.add_space(3.0);
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "{} · {} · Fossroot {}",
+                        info.os,
+                        if is_elevated() {
+                            "running as administrator"
+                        } else {
+                            "running as a normal user"
+                        },
+                        env!("CARGO_PKG_VERSION")
+                    ))
+                    .weak()
+                    .size(11.0),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(
+                            "Unofficial community tool — not affiliated with DISA or the DoD.",
+                        )
+                        .weak()
+                        .size(11.0),
+                    );
+                });
+            });
+            ui.add_space(3.0);
+        });
+
         // Actions are recorded here and executed after the panel closure, since
         // the closure holds an immutable borrow of self.state.
-        enum Action {
-            Reload,
-            Install(Location),
-            AskRemove,
-        }
         let mut action: Option<Action> = None;
+        let mut relaunch = false;
         let mut show_certs = self.show_certs;
         let busy = self.busy;
 
@@ -304,7 +423,7 @@ impl eframe::App for App {
             State::Failed(err) => {
                 ui.vertical_centered(|ui| {
                     ui.add_space(100.0);
-                    ui.colored_label(Color32::from_rgb(0xcc, 0x33, 0x33), "Verification or download failed — nothing was changed.");
+                    ui.colored_label(RED, "Verification or download failed — nothing was changed.");
                     ui.add_space(6.0);
                     ui.label(RichText::new(err).monospace());
                     ui.add_space(10.0);
@@ -342,8 +461,7 @@ impl eframe::App for App {
                         ui.label(format!("· {} certificates ·", bundle.certs.len()));
                         if bundle.verify.manifest_signed {
                             ui.label(
-                                RichText::new("✔ DISA manifest signature verified")
-                                    .color(Color32::from_rgb(0x2e, 0x9e, 0x5b)),
+                                RichText::new("✔ DISA manifest signature verified").color(GREEN),
                             );
                         }
                         let anchor_word = if bundle.group == Group::Dod {
@@ -356,7 +474,7 @@ impl eframe::App for App {
                                 "✔ all chains verify to {anchor_word} ({})",
                                 bundle.verify.anchored_roots.join(", ")
                             ))
-                            .color(Color32::from_rgb(0x2e, 0x9e, 0x5b)),
+                            .color(GREEN),
                         );
                     });
                     ui.horizontal(|ui| {
@@ -367,74 +485,110 @@ impl eframe::App for App {
                 ui.add_space(8.0);
 
                 // --- summary cards ---
+                // Which store locations are real, distinct targets here.
+                let locations: &[Location] = if info.has_user_store {
+                    &[Location::CurrentUser, Location::LocalMachine]
+                } else {
+                    &[Location::LocalMachine]
+                };
                 ui.horizontal(|ui| {
-                    summary_card(ui, "Current User", &data.user);
-                    summary_card(ui, "Local Machine", &data.machine);
+                    for &loc in locations {
+                        summary_card(ui, location_name(loc), data.report(loc));
+                    }
                 });
                 ui.add_space(8.0);
 
                 // --- actions ---
-                ui.horizontal(|ui| {
-                    let missing_user = data.user.missing;
-                    if ui
-                        .add_enabled(
-                            !busy && missing_user > 0,
-                            egui::Button::new(format!("Install {missing_user} missing (Current User)")),
-                        )
-                        .on_hover_text("No admin needed. Windows will ask you to confirm each new root certificate.")
-                        .clicked()
-                    {
-                        action = Some(Action::Install(Location::CurrentUser));
-                    }
-                    let missing_machine = data.machine.missing;
-                    if ui
-                        .add_enabled(
-                            !busy && missing_machine > 0 && is_elevated(),
-                            egui::Button::new(format!("Install {missing_machine} missing (Machine)")),
-                        )
-                        .on_hover_text(if is_elevated() {
-                            "Installs into the Local Machine stores."
+                ui.horizontal_wrapped(|ui| {
+                    for &loc in locations {
+                        let missing = data.report(loc).missing;
+                        let label = if info.has_user_store {
+                            format!("Install {missing} missing → {}", location_name(loc))
                         } else {
-                            "Requires administrator — use 'Relaunch as admin'."
-                        })
-                        .clicked()
-                    {
-                        action = Some(Action::Install(Location::LocalMachine));
+                            format!("Install {missing} missing")
+                        };
+                        if ui
+                            .add_enabled(
+                                !busy && missing > 0 && can_write(loc),
+                                egui::Button::new(label),
+                            )
+                            .on_hover_text(install_hint(loc))
+                            .on_disabled_hover_text(install_hint(loc))
+                            .clicked()
+                        {
+                            action = Some(Action::Install(loc));
+                        }
                     }
-                    if !is_elevated() && ui.add_enabled(!busy, egui::Button::new("🛡 Relaunch as admin")).clicked() {
-                        relaunch_elevated();
-                    }
-                    if ui
-                        .add_enabled(!busy && data.user.installed > 0, egui::Button::new("Remove all (Current User)"))
-                        .clicked()
+                    if cfg!(windows)
+                        && !is_elevated()
+                        && ui
+                            .add_enabled(!busy, egui::Button::new("🛡 Relaunch as admin"))
+                            .on_hover_text("Opens an elevated copy of Fossroot (UAC prompt) for Local Machine changes.")
+                            .clicked()
                     {
-                        action = Some(Action::AskRemove);
+                        relaunch = true;
+                    }
+                    for &loc in locations {
+                        let installed = data.report(loc).installed;
+                        let label = if info.has_user_store {
+                            format!("Remove all ({})", location_name(loc))
+                        } else {
+                            "Remove all".to_string()
+                        };
+                        if ui
+                            .add_enabled(
+                                !busy && installed > 0 && can_write(loc),
+                                egui::Button::new(label),
+                            )
+                            .on_hover_text("Removes exactly the certificates in the current DISA bundle — nothing else.")
+                            .clicked()
+                        {
+                            action = Some(Action::AskRemove(loc));
+                        }
                     }
                     if busy {
                         ui.spinner();
                     }
                     if let Some(result) = &self.last_action {
                         match result {
-                            Ok(msg) => ui.colored_label(Color32::from_rgb(0x2e, 0x9e, 0x5b), msg),
-                            Err(e) => ui.colored_label(Color32::from_rgb(0xcc, 0x33, 0x33), e),
+                            Ok(msg) => ui.colored_label(GREEN, msg),
+                            Err(e) => ui.colored_label(RED, e),
                         };
                     }
                 });
+                if !info.has_user_store {
+                    ui.label(
+                        RichText::new(format!(
+                            "{} has a single system-wide trust store; changes need administrator \
+                             authorization and apply to every user and application that uses the OS store.",
+                            info.os
+                        ))
+                        .weak(),
+                    );
+                }
                 ui.add_space(8.0);
 
                 // --- certificate table ---
                 ui.checkbox(&mut show_certs, "Show certificate details");
                 if show_certs {
                     ui.add_space(4.0);
-                    TableBuilder::new(ui)
+                    let mut table = TableBuilder::new(ui)
                         .striped(true)
                         .column(Column::remainder().at_least(220.0))
                         .column(Column::auto().at_least(50.0))
-                        .column(Column::auto().at_least(80.0))
-                        .column(Column::auto().at_least(80.0))
-                        .column(Column::auto().at_least(80.0))
+                        .column(Column::auto().at_least(80.0));
+                    for _ in locations {
+                        table = table.column(Column::auto().at_least(80.0));
+                    }
+                    let mut titles = vec!["Certificate", "Store", "Expires"];
+                    if info.has_user_store {
+                        titles.extend(["User", "Machine"]);
+                    } else {
+                        titles.push("Status");
+                    }
+                    table
                         .header(22.0, |mut header| {
-                            for title in ["Certificate", "Store", "Expires", "User", "Machine"] {
+                            for title in titles {
                                 header.col(|ui| {
                                     ui.label(RichText::new(title).strong());
                                 });
@@ -444,7 +598,6 @@ impl eframe::App for App {
                             body.rows(20.0, data.user.entries.len(), |mut row| {
                                 let i = row.index();
                                 let ue = &data.user.entries[i];
-                                let me = &data.machine.entries[i];
                                 row.col(|ui| {
                                     ui.label(ue.cert.display_name())
                                         .on_hover_text(format!(
@@ -462,8 +615,10 @@ impl eframe::App for App {
                                 row.col(|ui| {
                                     ui.label(fossroot_core::certs::format_unix(ue.cert.not_after));
                                 });
-                                row.col(|ui| status_chip(ui, ue.status));
-                                row.col(|ui| status_chip(ui, me.status));
+                                for &loc in locations {
+                                    let status = data.report(loc).entries[i].status;
+                                    row.col(|ui| status_chip(ui, status));
+                                }
                             });
                         });
                 }
@@ -471,102 +626,58 @@ impl eframe::App for App {
         });
 
         self.show_certs = show_certs;
+        if relaunch {
+            elevate::relaunch_elevated();
+        }
         match action {
             Some(Action::Reload) => {
                 self.state = State::Loading;
                 self.spawn_load();
             }
-            Some(Action::Install(location)) => self.spawn_apply(apply_install, location),
-            Some(Action::AskRemove) => self.confirm_remove = true,
+            Some(Action::Install(location)) => self.install(location),
+            Some(Action::AskRemove(location)) => self.confirm_remove = Some(location),
             None => {}
         }
 
         // --- remove confirmation modal ---
-        if self.confirm_remove {
-            egui::Window::new("Remove all DoD certificates?")
+        if let Some(location) = self.confirm_remove {
+            let mut decision: Option<bool> = None;
+            egui::Window::new("Remove all bundle certificates?")
                 .collapsible(false)
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                 .show(ctx, |ui| {
-                    ui.label(
-                        "This removes every certificate from the current DISA bundle from your\n\
-                         Current User stores — exactly what Fossroot manages, nothing else.\n\
+                    ui.label(format!(
+                        "This removes every certificate from the current DISA bundle from the\n\
+                         {} — exactly what Fossroot manages, nothing else.\n\
                          You can reinstall at any time.",
-                    );
+                        location_name(location)
+                    ));
+                    if needs_elevated_cli(location) {
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new("You will be asked for an administrator password.")
+                                .weak(),
+                        );
+                    }
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
                         if ui.button("Cancel").clicked() {
-                            self.confirm_remove = false;
+                            decision = Some(false);
                         }
-                        if ui
-                            .button(
-                                RichText::new("Remove them")
-                                    .color(Color32::from_rgb(0xcc, 0x33, 0x33)),
-                            )
-                            .clicked()
-                        {
-                            self.confirm_remove = false;
-                            self.spawn_apply(apply_remove, Location::CurrentUser);
+                        if ui.button(RichText::new("Remove them").color(RED)).clicked() {
+                            decision = Some(true);
                         }
                     });
                 });
+            match decision {
+                Some(true) => {
+                    self.confirm_remove = None;
+                    self.remove(location);
+                }
+                Some(false) => self.confirm_remove = None,
+                None => {}
+            }
         }
     }
 }
-
-#[cfg(windows)]
-pub fn is_elevated() -> bool {
-    use windows::Win32::Foundation::HANDLE;
-    use windows::Win32::Security::{
-        GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
-    };
-    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
-    unsafe {
-        let mut token = HANDLE::default();
-        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
-            return false;
-        }
-        let mut elevation = TOKEN_ELEVATION::default();
-        let mut len = 0u32;
-        let ok = GetTokenInformation(
-            token,
-            TokenElevation,
-            Some(&mut elevation as *mut _ as *mut core::ffi::c_void),
-            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
-            &mut len,
-        );
-        ok.is_ok() && elevation.TokenIsElevated != 0
-    }
-}
-
-#[cfg(not(windows))]
-pub fn is_elevated() -> bool {
-    false
-}
-
-#[cfg(windows)]
-fn relaunch_elevated() {
-    use windows::core::{w, PCWSTR};
-    use windows::Win32::UI::Shell::ShellExecuteW;
-    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-    if let Ok(exe) = std::env::current_exe() {
-        let exe_w: Vec<u16> = exe
-            .to_string_lossy()
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect();
-        unsafe {
-            ShellExecuteW(
-                None,
-                w!("runas"),
-                PCWSTR(exe_w.as_ptr()),
-                PCWSTR::null(),
-                PCWSTR::null(),
-                SW_SHOWNORMAL,
-            );
-        }
-    }
-}
-
-#[cfg(not(windows))]
-fn relaunch_elevated() {}

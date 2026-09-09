@@ -1,7 +1,7 @@
 use clap::{Parser, Subcommand};
 use fossroot_core::certs::format_unix;
 use fossroot_core::store::{platform, Location, StoreKind, SystemStore, TrustStore};
-use fossroot_core::{diff, Bundle, CertStatus, DiffReport};
+use fossroot_core::{diff, platform_info, Bundle, CertStatus, DiffReport};
 
 /// `0.1.0 (abc123, x86_64-unknown-linux-gnu)` — hash and target are injected
 /// by build.rs; tarball builds without git report "unknown".
@@ -54,7 +54,8 @@ enum Command {
     },
     /// Install missing bundle certificates into a trust store
     Install {
-        /// Target the Local Machine stores (requires an elevated shell)
+        /// Target the machine-wide store (needs admin/sudo). Default on Linux,
+        /// which has no per-user store.
         #[arg(long)]
         machine: bool,
         #[arg(long, value_name = "FILE")]
@@ -68,7 +69,8 @@ enum Command {
     },
     /// Remove every bundle certificate (full uninstall of what Fossroot manages)
     Remove {
-        /// Target the Local Machine stores (requires an elevated shell)
+        /// Target the machine-wide store (needs admin/sudo). Default on Linux,
+        /// which has no per-user store.
         #[arg(long)]
         machine: bool,
         #[arg(long, value_name = "FILE")]
@@ -174,6 +176,24 @@ fn load_bundle(
     Ok(bundle)
 }
 
+/// Resolve `--machine` to a store location. Platforms without a per-user
+/// store (Linux) always target the system-wide store.
+fn target_location(machine: bool) -> Location {
+    if machine || !platform_info().has_user_store {
+        Location::LocalMachine
+    } else {
+        Location::CurrentUser
+    }
+}
+
+fn location_name(location: Location) -> &'static str {
+    let info = platform_info();
+    match location {
+        Location::CurrentUser => info.user_store_name,
+        Location::LocalMachine => info.machine_store_name,
+    }
+}
+
 fn diff_location(
     bundle: &Bundle,
     location: Location,
@@ -241,6 +261,7 @@ fn status(
 
     if json {
         let out = serde_json::json!({
+            "platform": platform_info(),
             "bundle": {
                 "group": bundle.group,
                 "version": bundle.version,
@@ -258,19 +279,31 @@ fn status(
 
     print_verification(&bundle);
     println!();
-    // Effective trust: a cert works if either the user or machine store has it.
-    let effective = user
-        .entries
-        .iter()
-        .zip(machine.entries.iter())
-        .filter(|(u, m)| u.status == CertStatus::Installed || m.status == CertStatus::Installed)
-        .count();
-    let usable_total = user.installed + user.missing;
-    println!("Effective trust: {effective}/{usable_total} DoD CAs usable on this machine");
-    for (name, report) in [("Current User ", &user), ("Local Machine", &machine)] {
+    let info = platform_info();
+    let locations: Vec<(&str, &DiffReport)> = if info.has_user_store {
+        vec![
+            (info.user_store_name, &user),
+            (info.machine_store_name, &machine),
+        ]
+    } else {
+        vec![(info.machine_store_name, &machine)]
+    };
+    let name_width = locations.iter().map(|(n, _)| n.len()).max().unwrap_or(0);
+    if info.has_user_store {
+        // Effective trust: a cert works if either the user or machine store has it.
+        let effective = user
+            .entries
+            .iter()
+            .zip(machine.entries.iter())
+            .filter(|(u, m)| u.status == CertStatus::Installed || m.status == CertStatus::Installed)
+            .count();
+        let usable_total = user.installed + user.missing;
+        println!("Effective trust: {effective}/{usable_total} DoD CAs usable on this machine");
+    }
+    for (name, report) in &locations {
         let usable = report.installed + report.missing;
         println!(
-            "{name}: {}/{} installed, {} missing{}{}",
+            "{name:<name_width$}: {}/{} installed, {} missing{}{}",
             report.installed,
             usable,
             report.missing,
@@ -291,22 +324,32 @@ fn status(
         println!();
         println!(
             "{:<44} {:<5} {:<10} {:<10}",
-            "Certificate", "Store", "Expires", "User/Machine"
+            "Certificate",
+            "Store",
+            "Expires",
+            if info.has_user_store {
+                "User/Machine"
+            } else {
+                "Status"
+            }
         );
         for (ue, me) in user.entries.iter().zip(machine.entries.iter()) {
+            let status = if info.has_user_store {
+                format!("{:?}/{:?}", ue.status, me.status)
+            } else {
+                format!("{:?}", me.status)
+            };
             println!(
-                "{:<44} {:<5} {:<10} {:?}/{:?}",
+                "{:<44} {:<5} {:<10} {status}",
                 ue.cert.display_name(),
                 match ue.store {
                     StoreKind::Root => "ROOT",
                     StoreKind::Ca => "CA",
                 },
                 format_unix(ue.cert.not_after),
-                ue.status,
-                me.status
             );
         }
-        for (loc, report) in [("CurrentUser", &user), ("LocalMachine", &machine)] {
+        for (loc, report) in &locations {
             for stale in &report.stale {
                 println!(
                     "STALE in {loc}: {} (expires {})",
@@ -316,14 +359,20 @@ fn status(
             }
         }
     } else {
-        let missing_user: Vec<_> = user
+        // The store a plain `fossroot install` would write to.
+        let default_loc = target_location(false);
+        let default_report = match default_loc {
+            Location::CurrentUser => &user,
+            Location::LocalMachine => &machine,
+        };
+        let missing_default: Vec<_> = default_report
             .entries
             .iter()
             .filter(|e| e.status == CertStatus::Missing)
             .collect();
-        if !missing_user.is_empty() {
-            println!("\nMissing from Current User:");
-            for e in missing_user {
+        if !missing_default.is_empty() {
+            println!("\nMissing from {}:", location_name(default_loc));
+            for e in missing_default {
                 println!(
                     "  {} [{}] expires {}",
                     e.cert.display_name(),
@@ -342,13 +391,22 @@ fn status(
 
 fn probe_write_or_explain(location: Location) -> Result<(), Box<dyn std::error::Error>> {
     let store = platform();
+    let info = platform_info();
     for kind in [StoreKind::Root, StoreKind::Ca] {
         if let Err(e) = store.probe_write(SystemStore { location, kind }) {
             if location == Location::LocalMachine {
+                let alternative = if info.has_user_store {
+                    format!(
+                        ", or drop --machine to install into your {} only (no admin needed)",
+                        info.user_store_name
+                    )
+                } else {
+                    String::new()
+                };
                 return Err(format!(
-                    "cannot write to the Local Machine store ({e}).\n\
-                     Run this command from an elevated (Administrator) shell, or drop\n\
-                     --machine to install for the current user only (no admin needed)."
+                    "cannot write to the {} ({e}).\n\
+                     To change it, {}{alternative}.",
+                    info.machine_store_name, info.elevation_hint
                 )
                 .into());
             }
@@ -377,11 +435,7 @@ fn install(
     prune: bool,
     yes: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let location = if machine {
-        Location::LocalMachine
-    } else {
-        Location::CurrentUser
-    };
+    let location = target_location(machine);
     probe_write_or_explain(location)?;
     let bundle = load_bundle(group, offline)?;
     print_verification(&bundle);
@@ -406,7 +460,7 @@ fn install(
         return Ok(());
     }
 
-    println!("\nPlanned changes for {:?}:", location);
+    println!("\nPlanned changes for {}:", location_name(location));
     for e in &to_install {
         println!(
             "  + {} → {} store (expires {})",
@@ -448,6 +502,7 @@ fn install(
             }
         }
     }
+    store.commit()?;
     println!("\nDone: {added} installed, {pruned} removed.");
     Ok(())
 }
@@ -458,11 +513,7 @@ fn remove(
     offline: Option<std::path::PathBuf>,
     yes: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let location = if machine {
-        Location::LocalMachine
-    } else {
-        Location::CurrentUser
-    };
+    let location = target_location(machine);
     probe_write_or_explain(location)?;
     let bundle = load_bundle(group, offline)?;
     let report = diff_location(&bundle, location)?;
@@ -473,15 +524,16 @@ fn remove(
         .collect();
     if installed.is_empty() {
         println!(
-            "No bundle certificates are present in {:?}; nothing to remove.",
-            location
+            "No bundle certificates are present in the {}; nothing to remove.",
+            location_name(location)
         );
         return Ok(());
     }
     println!(
-        "This removes {} DoD certificates from {:?}:",
+        "This removes {} {} certificates from the {}:",
         installed.len(),
-        location
+        bundle.group.name(),
+        location_name(location)
     );
     for e in &installed {
         println!("  - {}", e.cert.display_name());
@@ -503,6 +555,7 @@ fn remove(
             removed += 1;
         }
     }
+    store.commit()?;
     println!("Done: {removed} removed.");
     Ok(())
 }
