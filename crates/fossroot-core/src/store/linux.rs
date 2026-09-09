@@ -6,7 +6,9 @@
 //!
 //! - writes each managed certificate as its own PEM file, named by SHA-1
 //!   thumbprint, into the distro's "local anchors" source directory;
-//! - runs the distro's update command so the change takes effect;
+//! - runs the distro's update command once per batch ([`TrustStore::commit`])
+//!   so the change takes effect — that command takes a second or more, and a
+//!   full bundle is ~45 certificates;
 //! - classifies a listed anchor as belonging to the ROOT or CA logical store by
 //!   whether it is self-issued, so the shared [`crate::diff`] logic still works.
 //!
@@ -20,7 +22,21 @@ use crate::certs::{hex, to_pem, CertInfo};
 use crate::store::{InstalledCert, StoreKind, SystemStore, TrustStore};
 use crate::{Error, Result};
 
-pub struct LinuxStore;
+/// Tracks whether anchors changed since the last `update-ca-*` run, so a
+/// batch of adds/removes costs one rebuild. If a caller forgets `commit`, the
+/// rebuild still happens on drop (best effort — errors are not reportable).
+#[derive(Default)]
+pub struct LinuxStore {
+    dirty: std::cell::Cell<bool>,
+}
+
+impl Drop for LinuxStore {
+    fn drop(&mut self) {
+        if self.dirty.get() {
+            let _ = self.commit();
+        }
+    }
+}
 
 /// A distro's trust-anchor layout: where Fossroot drops PEM files, and the
 /// command that rebuilds the consolidated trust store afterwards.
@@ -122,7 +138,8 @@ impl TrustStore for LinuxStore {
         let path = layout.anchor_dir.join(anchor_filename(&info.sha1));
         std::fs::write(&path, to_pem(der))
             .map_err(|e| Error::Store(format!("writing {}: {e}", path.display())))?;
-        run_update(&layout)
+        self.dirty.set(true);
+        Ok(())
     }
 
     fn remove_by_sha1(&self, _store: SystemStore, sha1: &[u8; 20]) -> Result<bool> {
@@ -133,8 +150,17 @@ impl TrustStore for LinuxStore {
         }
         std::fs::remove_file(&path)
             .map_err(|e| Error::Store(format!("removing {}: {e}", path.display())))?;
-        run_update(&layout)?;
+        self.dirty.set(true);
         Ok(true)
+    }
+
+    fn commit(&self) -> Result<()> {
+        if !self.dirty.get() {
+            return Ok(());
+        }
+        run_update(&detect_layout()?)?;
+        self.dirty.set(false);
+        Ok(())
     }
 
     fn probe_write(&self, _store: SystemStore) -> Result<()> {

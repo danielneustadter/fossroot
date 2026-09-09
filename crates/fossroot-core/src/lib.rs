@@ -17,7 +17,10 @@ pub mod verify;
 pub use bundle::{Bundle, Group, DOD_BUNDLE_URL};
 pub use certs::CertInfo;
 pub use diff::{CertStatus, DiffEntry, DiffReport};
-pub use store::{InstalledCert, Location, StoreKind, SystemStore, TrustStore};
+pub use store::{
+    is_elevated, platform_info, InstalledCert, Location, PlatformInfo, StoreKind, SystemStore,
+    TrustStore,
+};
 
 /// Errors produced by fossroot-core.
 #[derive(Debug, thiserror::Error)]

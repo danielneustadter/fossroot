@@ -36,6 +36,8 @@ use crate::{Error, Result};
 
 pub struct MacStore;
 
+const SYSTEM_KEYCHAIN: &str = "/Library/Keychains/System.keychain";
+
 // `SecTrustSettingsRemoveTrustSettings` has been public Security.framework API
 // since macOS 10.3 but is not bound by security-framework-sys; declare it here
 // so removal of a root also clears its trust-settings residue. (The Windows
@@ -52,7 +54,7 @@ fn keychain_for(location: Location) -> Result<SecKeychain> {
         Location::CurrentUser => {
             SecKeychain::default().map_err(|e| Error::Store(format!("open login keychain: {e}")))
         }
-        Location::LocalMachine => SecKeychain::open("/Library/Keychains/System.keychain")
+        Location::LocalMachine => SecKeychain::open(SYSTEM_KEYCHAIN)
             .map_err(|e| Error::Store(format!("open system keychain: {e}"))),
     }
 }
@@ -167,9 +169,18 @@ impl TrustStore for MacStore {
     }
 
     fn probe_write(&self, store: SystemStore) -> Result<()> {
-        // Opening the target keychain is the cheapest signal we can get without
-        // mutating anything; the system keychain additionally needs admin, which
-        // surfaces at write time.
-        keychain_for(store.location).map(|_| ())
+        keychain_for(store.location)?;
+        if store.location == Location::LocalMachine {
+            // Opening a keychain handle succeeds for everyone; what actually
+            // gates writes to the System keychain is file permission on the
+            // keychain database (root:wheel). Open it for writing without
+            // truncating: a cheap, non-mutating check that fails with EACCES
+            // for a non-root process before any work is planned.
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(SYSTEM_KEYCHAIN)
+                .map_err(|e| Error::Store(format!("{SYSTEM_KEYCHAIN} is not writable: {e}")))?;
+        }
+        Ok(())
     }
 }
