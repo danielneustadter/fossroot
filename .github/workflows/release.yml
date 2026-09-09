@@ -1,5 +1,13 @@
 name: Release
 
+# Cut a release by pushing a v* tag. Each platform job builds its artifacts,
+# smoke-tests them, and attaches them to the GitHub release; the jobs are
+# independent so one platform failing never blocks the others.
+#
+#   Windows : fossroot-<v>-windows-{x86_64,arm64}.exe (+ .sha256)
+#   macOS   : Fossroot-<v>-macos-universal.{dmg,zip}  (+ SHA256SUMS.macos)
+#   Linux   : AppImage, .deb, .rpm for x86_64 and aarch64 (+ SHA256SUMS.linux-<arch>)
+
 on:
   push:
     tags: ["v*"]
@@ -8,32 +16,123 @@ permissions:
   contents: write
 
 jobs:
+  # Creates the release first with the CHANGELOG section as its body, so the
+  # platform jobs only attach files.
+  create-release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Extract release notes from CHANGELOG.md
+        run: |
+          ver="${GITHUB_REF_NAME#v}"
+          awk -v ver="$ver" '
+            /^## \[/ { if (found) exit; if (index($0, "[" ver "]")) { found=1; next } }
+            found { print }
+          ' CHANGELOG.md > RELEASE_NOTES.md
+          if [ ! -s RELEASE_NOTES.md ]; then
+            echo "No CHANGELOG section for $ver; release notes will be auto-generated." > RELEASE_NOTES.md
+          fi
+          cat RELEASE_NOTES.md
+      - uses: softprops/action-gh-release@v2
+        with:
+          name: Fossroot ${{ github.ref_name }}
+          body_path: RELEASE_NOTES.md
+          generate_release_notes: true
+
   windows:
+    needs: create-release
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-pc-windows-msvc
+            label: x86_64
+          - target: aarch64-pc-windows-msvc
+            label: arm64
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
-      - run: cargo build --release
-      - name: Compute SHA-256
+        with:
+          key: ${{ matrix.target }}
+      - run: cargo build --release -p fossroot --target ${{ matrix.target }}
+      - name: Stage artifact and checksum
         shell: pwsh
         run: |
-          $hash = (Get-FileHash target/release/fossroot.exe -Algorithm SHA256).Hash.ToLower()
-          "$hash  fossroot.exe" | Out-File -Encoding ascii fossroot.exe.sha256
+          $v = (Select-String -Path Cargo.toml -Pattern '^version = "(.*)"' | Select-Object -First 1).Matches.Groups[1].Value
+          New-Item -ItemType Directory -Force dist | Out-Null
+          $name = "fossroot-$v-windows-${{ matrix.label }}.exe"
+          Copy-Item "target/${{ matrix.target }}/release/fossroot.exe" "dist/$name"
+          $hash = (Get-FileHash "dist/$name" -Algorithm SHA256).Hash.ToLower()
+          "$hash  $name" | Out-File -Encoding ascii "dist/$name.sha256"
+          Get-ChildItem dist
+      - name: Smoke test
+        # The exe uses the GUI subsystem, so stdout only appears via the
+        # attached console; treat this as advisory.
+        if: matrix.label == 'x86_64'
+        continue-on-error: true
+        shell: cmd
+        run: for %%f in (dist\*.exe) do %%f --version
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+
+  macos:
+    needs: create-release
+    runs-on: macos-latest
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin, x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release -p fossroot --target aarch64-apple-darwin
+      - run: cargo build --release -p fossroot --target x86_64-apple-darwin
+      - name: Create universal binary
+        run: |
+          mkdir -p target/universal
+          lipo -create -output target/universal/fossroot \
+            target/aarch64-apple-darwin/release/fossroot \
+            target/x86_64-apple-darwin/release/fossroot
+          lipo -info target/universal/fossroot
+      - name: Build Fossroot.app, .dmg, .zip
+        run: bash packaging/macos/build-app.sh target/universal/fossroot
+      - name: Smoke test
+        run: |
+          dist/Fossroot.app/Contents/MacOS/fossroot --version
+          codesign --verify --deep --strict dist/Fossroot.app
+          hdiutil verify dist/Fossroot-*.dmg
+          cat dist/SHA256SUMS.macos
       - uses: softprops/action-gh-release@v2
         with:
           files: |
-            target/release/fossroot.exe
-            fossroot.exe.sha256
-          generate_release_notes: true
+            dist/Fossroot-*.dmg
+            dist/Fossroot-*.zip
+            dist/SHA256SUMS.macos
 
   # ubuntu-22.04 keeps the glibc floor low for the AppImage.
   linux:
-    runs-on: ubuntu-22.04
+    needs: create-release
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-22.04
+            arch: x86_64
+          - runner: ubuntu-22.04-arm
+            arch: aarch64
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.arch }}
       # Prebuilt cargo-deb/generate-rpm binaries need a newer glibc than
       # ubuntu-22.04 ships, so compile them; rust-cache keeps ~/.cargo/bin warm.
       - name: Install packaging tools
@@ -48,20 +147,24 @@ jobs:
           target/release/fossroot man --out target/gen/man
       - name: Build AppImage, deb, rpm
         run: |
-          bash packaging/appimage/build-appimage.sh
+          ARCH=${{ matrix.arch }} bash packaging/appimage/build-appimage.sh
           cargo deb -p fossroot --no-build --no-strip
           cargo generate-rpm -p crates/fossroot
+      - name: Smoke test
+        run: |
+          ./dist/Fossroot-*-${{ matrix.arch }}.AppImage --appimage-extract-and-run --version
+          sudo apt-get install -y ./target/debian/fossroot_*.deb
+          fossroot --version
       - name: Compute SHA-256s
         run: |
           for f in dist/Fossroot-*.AppImage target/debian/*.deb target/generate-rpm/*.rpm; do
             (cd "$(dirname "$f")" && sha256sum "$(basename "$f")")
-          done > dist/SHA256SUMS.linux
-          cat dist/SHA256SUMS.linux
+          done > dist/SHA256SUMS.linux-${{ matrix.arch }}
+          cat dist/SHA256SUMS.linux-${{ matrix.arch }}
       - uses: softprops/action-gh-release@v2
         with:
           files: |
             dist/Fossroot-*.AppImage
             target/debian/*.deb
             target/generate-rpm/*.rpm
-            dist/SHA256SUMS.linux
-          generate_release_notes: true
+            dist/SHA256SUMS.linux-${{ matrix.arch }}

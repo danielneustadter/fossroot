@@ -6,7 +6,7 @@
 # Not yet published to the AUR.
 
 pkgname=fossroot-git
-pkgver=0.1.0.r0.g0000000
+pkgver=0.3.0.r0.g0000000
 pkgrel=1
 pkgdesc="Open-source manager for DoD PKI CA certificate trust stores (DISA InstallRoot replacement)"
 arch=('x86_64' 'aarch64')

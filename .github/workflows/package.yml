@@ -1,8 +1,10 @@
 name: Package
 
-# Builds and smoke-tests the Linux distribution artifacts (AppImage, deb,
-# rpm) and checks the Nix flake. ubuntu-22.04 keeps the glibc floor low so
-# the AppImage runs on older distros.
+# Builds and smoke-tests every distribution artifact on every push, so a
+# tagged release never discovers a packaging break. Also the only place the
+# Linux trust-store backend is exercised for real: the runner has passwordless
+# sudo, so we install the live DISA bundle into its system store and remove
+# it again.
 
 on:
   push:
@@ -83,6 +85,84 @@ jobs:
             dist/Fossroot-*.AppImage.sha256
             target/debian/*.deb
             target/generate-rpm/*.rpm
+
+  # Real end-to-end run of the Linux backend against the live DISA bundle:
+  # install into the system trust store as root, verify coverage, remove,
+  # verify nothing is left behind.
+  linux-runtime:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release -p fossroot
+      - name: Install into the system trust store (root)
+        run: |
+          set -x
+          bin=target/release/fossroot
+          # Not root: must refuse cleanly, before any download.
+          if $bin install --yes 2>err.txt; then echo "expected non-root install to fail"; exit 1; fi
+          grep -q "sudo" err.txt
+          sudo $bin install --yes
+          ls -l /usr/local/share/ca-certificates/fossroot-*.crt | wc -l
+          # Every live bundle cert is now reported installed.
+          $bin status --json > status.json
+          jq -e '.platform.has_user_store == false' status.json
+          jq -e '.local_machine.missing == 0 and .local_machine.installed > 40' status.json
+          # update-ca-certificates linked our anchors into the consolidated store.
+          ls /etc/ssl/certs/ | grep -c '^fossroot-' | xargs test 40 -lt
+          # A DoD root now verifies against the system bundle.
+          $bin export --out exported >/dev/null
+          openssl verify -CAfile /etc/ssl/certs/ca-certificates.crt exported/DoD_Root_CA_3.cer
+      - name: Second install is a no-op
+        run: sudo target/release/fossroot install --yes | grep -q "Nothing to do"
+      - name: Remove and verify a clean uninstall
+        run: |
+          set -x
+          bin=target/release/fossroot
+          sudo $bin remove --yes
+          $bin status --json > status.json
+          jq -e '.local_machine.installed == 0' status.json
+          test "$(ls /usr/local/share/ca-certificates/ | grep -c '^fossroot-')" = 0
+          test "$(ls /etc/ssl/certs/ | grep -c '^fossroot-')" = 0
+
+  macos-app:
+    runs-on: macos-latest
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release -p fossroot
+      - name: Build Fossroot.app, .dmg, .zip
+        run: ARCH_LABEL=arm64 bash packaging/macos/build-app.sh
+      - name: Smoke test
+        run: |
+          set -x
+          dist/Fossroot.app/Contents/MacOS/fossroot --version
+          codesign --verify --deep --strict dist/Fossroot.app
+          plutil -lint dist/Fossroot.app/Contents/Info.plist
+          hdiutil verify dist/Fossroot-*.dmg
+          # Live status against DISA, read-only, from inside the bundle.
+          dist/Fossroot.app/Contents/MacOS/fossroot status --json > status.json
+          jq -e '.bundle.verify.manifest_signed == true and .platform.os == "macOS"' status.json
+          # Non-root machine-store write must refuse cleanly before any work.
+          if dist/Fossroot.app/Contents/MacOS/fossroot install --machine --yes 2>err.txt; then exit 1; fi
+          grep -q sudo err.txt
+      - name: Login-keychain roundtrip (intermediate CA only, no trust prompt)
+        run: |
+          curl -fsSL -o bundle.zip https://dl.dod.cyber.mil/wp-content/uploads/pki-pke/zip/unclass-certificates_pkcs7_DoD.zip
+          FOSSROOT_STORE_TEST=1 FOSSROOT_TEST_BUNDLE=$PWD/bundle.zip \
+            cargo test -p fossroot-core --test store_roundtrip -- --nocapture
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fossroot-macos-app
+          if-no-files-found: error
+          path: |
+            dist/Fossroot-*.dmg
+            dist/Fossroot-*.zip
+            dist/SHA256SUMS.macos
 
   nix:
     runs-on: ubuntu-latest
