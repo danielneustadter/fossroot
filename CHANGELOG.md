@@ -6,6 +6,20 @@ All notable changes to Fossroot. The format follows
 
 ## [Unreleased]
 
+### Fixed
+- **macOS: `sudo fossroot remove --machine` no longer hangs without a
+  display.** macOS requires a person at the screen to approve removing the
+  *last* admin trust setting, and the Security API asks for approval to
+  remove any admin trust setting, so over ssh, MDM, or CI removal waited
+  forever (also `install --prune`). The System keychain is now managed
+  through Apple's `/usr/bin/security` tool, which needs no approval when run
+  as root. The last remaining admin trust setting is overwritten with the
+  neutral "unspecified" result (it grants nothing) instead of being deleted.
+  A root now counts as installed only if its trust settings actually grant
+  trust. Each `security` call has a 2-minute deadline: if macOS still asks
+  for approval, Fossroot stops with an explanation instead of hanging. The
+  login keychain still uses the Security API.
+
 ## [0.4.1] - 2026-12-12
 
 A bug-fix release for macOS and Linux trust stores. Windows behaviour is
@@ -22,18 +36,6 @@ unchanged.
 - **macOS: "already in the keychain" is detected by error code**
   (`errSecDuplicateItem`) instead of by matching English error text, which
   could fail on other system languages.
-- **macOS: `sudo fossroot remove --machine` no longer hangs without a
-  display.** macOS requires a person at the screen to approve removing the
-  *last* admin trust setting, and the Security API asks for approval to
-  remove any admin trust setting, so over ssh, MDM, or CI removal waited
-  forever (also `install --prune`). The System keychain is now managed
-  through Apple's `/usr/bin/security` tool, which needs no approval when run
-  as root. The last remaining admin trust setting is overwritten with the
-  neutral "unspecified" result (it grants nothing) instead of being deleted.
-  A root now counts as installed only if its trust settings actually grant
-  trust. Each `security` call has a 2-minute deadline: if macOS still asks
-  for approval, Fossroot stops with an explanation instead of hanging. The
-  login keychain still uses the Security API.
 - **Linux: a failed `update-ca-certificates` / `update-ca-trust` is retried.**
   If the rebuild of the system trust bundle failed (or was interrupted),
   every later run saw the certificate files in place, reported them
