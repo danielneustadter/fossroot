@@ -136,7 +136,7 @@ fn classify(info: CertInfo, kind: StoreKind, trusted: &[[u8; 20]]) -> Option<Ins
         StoreKind::Root => info.is_self_issued && trusted.contains(&info.sha1),
         StoreKind::Ca => !info.is_self_issued,
     };
-    matches.then(|| InstalledCert {
+    matches.then_some(InstalledCert {
         subject: info.subject,
         sha1: info.sha1,
         not_after: info.not_after,
