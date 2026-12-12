@@ -31,27 +31,37 @@
 //! Changing *admin* trust settings is governed by the authorization right
 //! `com.apple.trust-settings.admin` ("entitled" or "authenticate-admin"; root
 //! gets no exemption). Apple's `security` tool holds the entitlement, so run
-//! as root it needs no prompt. But once a root process has touched the System
-//! keychain through the Security API (`SecKeychainOpen` + `SecItemCopyMatching`),
-//! admin trust changes made by that process *or any child it spawns* need
-//! interactive authorization: SecurityAgent waits for the console user, and
-//! with nobody at the screen (ssh, MDM, CI) `sudo fossroot remove --machine`
-//! blocked forever. This was reproduced in CI with a minimal probe. So the
-//! machine location never touches the keychain API in-process: it lists,
-//! adds, trusts, untrusts and deletes through `/usr/bin/security`. Reading
-//! trust settings in-process (`SecTrustSettingsCopyCertificates`) is harmless
-//! and stays.
+//! as root it changes admin trust settings without a prompt, which is why the
+//! machine location lists, adds, trusts, untrusts and deletes through
+//! `/usr/bin/security`. Reading trust settings in-process is harmless.
+//!
+//! One change still needs a person even then: removing the *last* admin
+//! trust-settings entry (emptying the admin domain). SecurityAgent waits for
+//! the console user, and with nobody at the screen (ssh, MDM, CI)
+//! `sudo fossroot remove --machine` used to block forever on the last root;
+//! every admin trust change queued behind it blocked too. Verified in CI:
+//! whichever root is last hangs, and the others never do. So the last entry
+//! is never removed: it is overwritten with the neutral result
+//! `unspecified` (no trust granted, no prompt), and the certificate itself is
+//! deleted. A root therefore counts as trusted only when its settings
+//! actually grant trust, never merely because an entry exists. As a last
+//! line of defence every `security` call has a deadline; one that expires
+//! stops all further System keychain changes in this process with a clear
+//! error instead of hanging.
 
 use std::ffi::OsStr;
+use std::io::Read;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use core_foundation::base::TCFType;
 use core_foundation_sys::base::OSStatus;
 use security_framework::certificate::SecCertificate;
 use security_framework::item::{ItemClass, ItemSearchOptions, Limit, Reference, SearchResult};
 use security_framework::os::macos::keychain::SecKeychain;
-use security_framework::trust_settings::{Domain, TrustSettings};
+use security_framework::trust_settings::{Domain, TrustSettings, TrustSettingsForCertificate};
 use security_framework_sys::base::{errSecDuplicateItem, errSecItemNotFound, SecCertificateRef};
 use security_framework_sys::trust_settings::SecTrustSettingsDomain;
 
@@ -75,17 +85,46 @@ extern "C" {
     ) -> OSStatus;
 }
 
-/// SHA-1 thumbprints of every certificate with explicit trust settings in
-/// `domain`. Used only to decide whether a keychain root is actually trusted;
-/// the detached references this enumeration yields are never deleted (see the
-/// module docs).
-fn trusted_sha1s(domain: Domain) -> Result<Vec<[u8; 20]>> {
-    let settings = TrustSettings::new(domain)
+/// A certificate with explicit trust settings in some domain.
+struct TrustEntry {
+    sha1: [u8; 20],
+    /// The settings make it a trust anchor (not merely `unspecified`).
+    grants: bool,
+}
+
+/// Every certificate with explicit trust settings in `domain`. Used only to
+/// decide whether a keychain root is actually trusted; the detached
+/// references this enumeration yields are never deleted (see the module
+/// docs).
+fn trust_entries(domain: Domain) -> Result<Vec<TrustEntry>> {
+    let settings = TrustSettings::new(domain);
+    let certs = settings
         .iter()
         .map_err(|e| Error::Store(format!("read trust settings: {e}")))?;
-    Ok(settings
-        .filter_map(|cert| CertInfo::from_der(&cert.to_der()).ok())
-        .map(|info| info.sha1)
+    Ok(certs
+        .filter_map(|cert| {
+            let info = CertInfo::from_der(&cert.to_der()).ok()?;
+            let grants = matches!(
+                settings.tls_trust_settings_for_certificate(&cert),
+                Ok(Some(
+                    TrustSettingsForCertificate::TrustRoot
+                        | TrustSettingsForCertificate::TrustAsRoot
+                ))
+            );
+            Some(TrustEntry {
+                sha1: info.sha1,
+                grants,
+            })
+        })
+        .collect())
+}
+
+/// Thumbprints whose settings in `domain` actually grant trust.
+fn trusted_sha1s(domain: Domain) -> Result<Vec<[u8; 20]>> {
+    Ok(trust_entries(domain)?
+        .into_iter()
+        .filter(|e| e.grants)
+        .map(|e| e.sha1)
         .collect())
 }
 
@@ -108,17 +147,84 @@ fn classify(info: CertInfo, kind: StoreKind, trusted: &[[u8; 20]]) -> Option<Ins
 // System keychain, via /usr/bin/security (see module docs for why).
 // ---------------------------------------------------------------------------
 
-/// Run `security` with stdin closed and output captured.
+/// How long one `security` call may take. Real calls finish in well under a
+/// second; only one waiting for an authorization dialog takes longer.
+const SECURITY_DEADLINE: Duration = Duration::from_secs(120);
+
+/// Set once a `security` call missed its deadline. macOS queues every later
+/// admin trust change behind the pending dialog, so stop instead of waiting
+/// the full deadline again for each certificate.
+static SECURITY_BLOCKED: AtomicBool = AtomicBool::new(false);
+
+fn blocked_error() -> Error {
+    Error::Store(format!(
+        "macOS is waiting for someone to approve a trust-settings change and \
+         nobody answered within {}s (is an authorization dialog open on the \
+         Mac's screen?). Fossroot stopped changing the System keychain; approve \
+         or cancel the dialog, or re-run from a logged-in session.",
+        SECURITY_DEADLINE.as_secs()
+    ))
+}
+
+/// Run `security` with stdin closed and output captured, giving up (and
+/// killing it) after [`SECURITY_DEADLINE`].
 fn security<I, S>(args: I) -> Result<Output>
 where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
-    Command::new(SECURITY_TOOL)
+    if SECURITY_BLOCKED.load(Ordering::SeqCst) {
+        return Err(blocked_error());
+    }
+    let spawn_err = |e: std::io::Error| Error::Store(format!("running {SECURITY_TOOL}: {e}"));
+    let mut child = Command::new(SECURITY_TOOL)
         .args(args)
         .stdin(Stdio::null())
-        .output()
-        .map_err(|e| Error::Store(format!("running {SECURITY_TOOL}: {e}")))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(spawn_err)?;
+    // Drain both pipes concurrently: `find-certificate -a -p` prints more
+    // than a pipe buffer holds, and would otherwise block before exiting.
+    let drain = |pipe: Option<Box<dyn Read + Send>>| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut pipe) = pipe {
+                let _ = pipe.read_to_end(&mut buf);
+            }
+            buf
+        })
+    };
+    let stdout = drain(
+        child
+            .stdout
+            .take()
+            .map(|p| Box::new(p) as Box<dyn Read + Send>),
+    );
+    let stderr = drain(
+        child
+            .stderr
+            .take()
+            .map(|p| Box::new(p) as Box<dyn Read + Send>),
+    );
+    let deadline = Instant::now() + SECURITY_DEADLINE;
+    let status = loop {
+        if let Some(status) = child.try_wait().map_err(spawn_err)? {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            SECURITY_BLOCKED.store(true, Ordering::SeqCst);
+            return Err(blocked_error());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    Ok(Output {
+        status,
+        stdout: stdout.join().unwrap_or_default(),
+        stderr: stderr.join().unwrap_or_default(),
+    })
 }
 
 fn check(output: Output, what: &str) -> Result<Output> {
@@ -231,20 +337,34 @@ fn system_remove(sha1: &[u8; 20]) -> Result<bool> {
     else {
         return Ok(false);
     };
-    // Strip admin trust settings first. They match by certificate hash, so a
-    // leftover would keep trusting the root whenever a server presents it,
-    // even after it leaves the keychain. Intermediates carry none.
-    if trusted_sha1s(Domain::Admin)?.contains(sha1) {
+    // Revoke admin trust first. Trust settings match by certificate hash, so
+    // a leftover grant would keep trusting the root whenever a server
+    // presents it, even after it leaves the keychain. Intermediates carry
+    // none.
+    let entries = trust_entries(Domain::Admin)?;
+    if entries.iter().any(|e| &e.sha1 == sha1 && e.grants) {
         with_cert_file(&der, |path| {
-            check(
+            let out = if entries.len() > 1 {
                 security([
                     OsStr::new("remove-trusted-cert"),
                     OsStr::new("-d"),
                     path.as_os_str(),
-                ])?,
-                "remove-trusted-cert",
-            )
-            .map(drop)
+                ])?
+            } else {
+                // The last admin entry: removing it needs a person at the
+                // screen (module docs). Overwrite it with the neutral
+                // result instead; it grants nothing.
+                security([
+                    OsStr::new("add-trusted-cert"),
+                    OsStr::new("-d"),
+                    OsStr::new("-r"),
+                    OsStr::new("unspecified"),
+                    OsStr::new("-k"),
+                    OsStr::new(SYSTEM_KEYCHAIN),
+                    path.as_os_str(),
+                ])?
+            };
+            check(out, "revoke admin trust").map(drop)
         })?;
     }
     let thumbprint = hex(sha1).to_uppercase();

@@ -366,9 +366,9 @@ jobs:
           # Watchdog: if it hangs again, sample the stuck processes and fail.
           sudo $bin remove --machine --offline "$DOD_ZIP" --yes </dev/null > out.txt 2>&1 &
           pid=$!
-          for _ in $(seq 1 120); do kill -0 "$pid" 2>/dev/null || break; sleep 1; done
+          for _ in $(seq 1 300); do kill -0 "$pid" 2>/dev/null || break; sleep 1; done
           if kill -0 "$pid" 2>/dev/null; then
-            echo "::error::remove --machine still running after 120s"
+            echo "::error::remove --machine still running after 300s"
             cat out.txt
             ps axo pid,ppid,user,command | grep -E 'fossroot|security|SecurityAgent' | grep -v grep || true
             for p in $(pgrep -x fossroot) $(pgrep -x security); do
@@ -383,10 +383,15 @@ jobs:
           $bin status --offline "$DOD_ZIP" --json > status.json
           jq -e '.local_machine.installed == 0' status.json
           if security find-certificate -c "DoD Root CA 3" /Library/Keychains/System.keychain; then exit 1; fi
-          # No admin trust-settings residue for any DoD root.
+          # No admin trust grant is left for any DoD root. The runner has no
+          # other admin entries, so the last root's entry is kept but
+          # neutralized (emptying the domain would need a person to approve).
           sudo security dump-trust-settings -d > trust.txt 2>&1 || true
           cat trust.txt
-          if grep -q "DoD Root CA" trust.txt; then echo "admin trust settings left behind"; exit 1; fi
+          certs=$(grep -c '^Cert [0-9]' trust.txt || true)
+          neutral=$(grep -c 'kSecTrustSettingsResultUnspecified' trust.txt || true)
+          test "$certs" -le 1
+          test "$certs" = "$neutral"
           # Reinstall and remove again: a clean roundtrip, not a one-off.
           sudo $bin install --machine --offline "$DOD_ZIP" --yes >/dev/null
           sudo $bin remove --machine --offline "$DOD_ZIP" --yes </dev/null
