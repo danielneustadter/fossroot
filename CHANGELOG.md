@@ -4,6 +4,34 @@ All notable changes to Fossroot. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
 [SemVer](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+- **macOS: a root whose trust step failed is now repaired.** A root CA that
+  made it into the keychain but whose "always trust" settings could not be
+  applied used to show as installed forever, so `install` never retried it.
+  A root now counts as installed only when it also has trust settings in the
+  matching domain (user for the login keychain, admin for the System
+  keychain); otherwise it shows as missing and the next `install` re-applies
+  the settings.
+- **macOS: "already in the keychain" is detected by error code**
+  (`errSecDuplicateItem`) instead of by matching English error text, which
+  could fail on other system languages.
+- **Linux: a failed `update-ca-certificates` / `update-ca-trust` is retried.**
+  If the rebuild of the system trust bundle failed (or was interrupted),
+  every later run saw the certificate files in place, reported them
+  installed, and never rebuilt. Fossroot now records a pending rebuild in
+  `/var/lib/fossroot/rebuild-pending` until one succeeds, and also notices
+  anchors newer than the consolidated bundle (from earlier versions).
+  `install` and `remove` finish the rebuild even when there is nothing to add
+  or remove.
+
+### Security
+- Upgraded `rsa` to 0.10 (with `sha1`/`sha2` 0.11), which fixes
+  RUSTSEC-2023-0071 (Marvin timing attack). Fossroot only verifies RSA
+  signatures with public keys, so it was never exposed, but the advisory
+  exception in `deny.toml` is gone.
+
 ## [0.4.0] - 2026-12-11
 
 A security and reliability release. Everyone should upgrade. If you used

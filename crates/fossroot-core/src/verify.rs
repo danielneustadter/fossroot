@@ -6,7 +6,7 @@ use cms::content_info::ContentInfo;
 use cms::signed_data::{SignedData, SignerIdentifier};
 use der::asn1::OctetString;
 use der::{Decode, Encode};
-use rsa::signature::hazmat::PrehashVerifier;
+use ecdsa::signature::hazmat::PrehashVerifier;
 use sha2::{Digest, Sha256, Sha384, Sha512};
 use x509_cert::Certificate;
 
@@ -383,8 +383,7 @@ pub fn verify_raw_signature(
     match alg_oid {
         SHA1_WITH_RSA | SHA256_WITH_RSA | SHA384_WITH_RSA | SHA512_WITH_RSA => {
             use rsa::pkcs1::DecodeRsaPublicKey;
-            let key =
-                rsa::RsaPublicKey::from_pkcs1_der(key_bits).map_err(|e| fail(e.to_string()))?;
+            let key = rsa::PublicKey::from_pkcs1_der(key_bits).map_err(|e| fail(e.to_string()))?;
             let (scheme, hashed): (rsa::pkcs1v15::Pkcs1v15Sign, Vec<u8>) = match alg_oid {
                 SHA1_WITH_RSA => (
                     rsa::pkcs1v15::Pkcs1v15Sign::new::<sha1::Sha1>(),
