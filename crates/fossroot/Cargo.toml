@@ -7,6 +7,15 @@ license.workspace = true
 repository.workspace = true
 authors.workspace = true
 
+[features]
+# Builds the console-subsystem fossroot-cli binary (Windows releases).
+cli-bin = []
+
+[[bin]]
+name = "fossroot-cli"
+path = "src/bin/fossroot-cli.rs"
+required-features = ["cli-bin"]
+
 [dependencies]
 fossroot-core = { path = "../fossroot-core" }
 clap = { version = "4", features = ["derive"] }
@@ -82,6 +91,10 @@ assets = [
 [package.metadata.generate-rpm.requires]
 # update-ca-trust comes from ca-certificates on RHEL/Fedora.
 ca-certificates = "*"
+
+[target.'cfg(unix)'.dependencies]
+# geteuid() for the AppImage ownership check in elevate.rs.
+libc = "0.2"
 
 [target.'cfg(windows)'.build-dependencies]
 winresource = "0.1"

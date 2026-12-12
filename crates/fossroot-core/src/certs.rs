@@ -28,6 +28,12 @@ pub struct CertInfo {
     pub sha256: [u8; 32],
     /// Subject == issuer (candidate trust anchor).
     pub is_self_issued: bool,
+    /// basicConstraints is present with cA = TRUE.
+    #[serde(skip)]
+    pub is_ca: bool,
+    /// keyUsage is absent, or present and includes keyCertSign.
+    #[serde(skip)]
+    pub can_sign_certs: bool,
     #[serde(skip)]
     pub der: Vec<u8>,
 }
@@ -50,7 +56,10 @@ impl CertInfo {
         let tbs = &cert.tbs_certificate;
         let subject = tbs.subject.to_string();
         let issuer = tbs.issuer.to_string();
+        let (is_ca, can_sign_certs) = ca_capability(cert);
         CertInfo {
+            is_ca,
+            can_sign_certs,
             is_self_issued: subject == issuer,
             subject,
             issuer,
@@ -78,6 +87,35 @@ impl CertInfo {
     }
 }
 
+/// Read basicConstraints (2.5.29.19) and keyUsage (2.5.29.15). An extension
+/// that fails to decode counts as "not a CA", which fails closed.
+fn ca_capability(cert: &Certificate) -> (bool, bool) {
+    use x509_cert::ext::pkix::{BasicConstraints, KeyUsage};
+    let mut is_ca = false;
+    let mut can_sign = true;
+    for ext in cert.tbs_certificate.extensions.iter().flatten() {
+        match ext.extn_id.to_string().as_str() {
+            "2.5.29.19" => {
+                is_ca = BasicConstraints::from_der(ext.extn_value.as_bytes())
+                    .map(|bc| bc.ca)
+                    .unwrap_or(false);
+            }
+            "2.5.29.15" => {
+                can_sign = KeyUsage::from_der(ext.extn_value.as_bytes())
+                    .map(|ku| ku.key_cert_sign())
+                    .unwrap_or(false);
+            }
+            _ => {}
+        }
+    }
+    (is_ca, can_sign)
+}
+
+/// Upper bound on certificates in one bundle. The largest DISA bundle (JITC)
+/// carries under 100; this only stops a hostile file from making chain
+/// building quadratic in an absurd count.
+pub const MAX_BUNDLE_CERTS: usize = 2000;
+
 /// Extract every certificate from a PKCS#7/CMS SignedData blob (DER or PEM).
 pub fn parse_p7b(bytes: &[u8]) -> Result<Vec<CertInfo>> {
     let der_bytes = maybe_pem_to_der(bytes)?;
@@ -90,6 +128,12 @@ pub fn parse_p7b(bytes: &[u8]) -> Result<Vec<CertInfo>> {
     let Some(cert_set) = &sd.certificates else {
         return Ok(Vec::new());
     };
+    if cert_set.0.len() > MAX_BUNDLE_CERTS {
+        return Err(Error::Verify(format!(
+            "bundle has {} certificates (limit {MAX_BUNDLE_CERTS})",
+            cert_set.0.len()
+        )));
+    }
     let mut out = Vec::new();
     for choice in cert_set.0.iter() {
         if let CertificateChoices::Certificate(cert) = choice {

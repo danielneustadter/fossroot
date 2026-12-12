@@ -1,3 +1,11 @@
 # Normalize line endings: text files use LF in the repo.
 * text=auto eol=lf
+# Never touch binary payloads: icons, screenshots, the pinned DER root anchors,
+# and the DISA bundle test fixtures.
 *.png binary
+*.ico binary
+*.icns binary
+*.cer binary
+*.der binary
+*.p7b binary
+*.zip binary

@@ -9,3 +9,7 @@ fossroot-export/
 # ...but the embedded DoD root anchors are source, not exported output.
 !crates/fossroot-core/src/anchors/
 !crates/fossroot-core/src/anchors/*.cer
+
+# ...and so are the official DISA bundles vendored as test fixtures.
+!crates/fossroot-core/tests/fixtures/
+!crates/fossroot-core/tests/fixtures/*.zip

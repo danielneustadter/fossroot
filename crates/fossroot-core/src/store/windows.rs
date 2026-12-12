@@ -16,6 +16,11 @@ use crate::{Error, Result};
 
 pub struct WindowsStore;
 
+// wincrypt.h: CERT_SYSTEM_STORE_<ID> << CERT_SYSTEM_STORE_LOCATION_SHIFT (16).
+// Not exported by the windows crate.
+const CERT_SYSTEM_STORE_LOCAL_MACHINE_GROUP_POLICY: u32 = 8 << 16;
+const CERT_SYSTEM_STORE_LOCAL_MACHINE_ENTERPRISE: u32 = 9 << 16;
+
 struct OpenStore(HCERTSTORE);
 
 impl Drop for OpenStore {
@@ -27,6 +32,19 @@ impl Drop for OpenStore {
 }
 
 fn open(store: SystemStore, readonly: bool) -> Result<OpenStore> {
+    open_at(
+        store,
+        match store.location {
+            Location::CurrentUser => CERT_SYSTEM_STORE_CURRENT_USER,
+            Location::LocalMachine => CERT_SYSTEM_STORE_LOCAL_MACHINE,
+        },
+        readonly,
+    )
+}
+
+/// Open the `store.kind` registry store at an explicit system-store location
+/// (e.g. the Group Policy or Enterprise hive of LocalMachine).
+fn open_at(store: SystemStore, location_flag: u32, readonly: bool) -> Result<OpenStore> {
     let name: Vec<u16> = match store.kind {
         StoreKind::Root => "ROOT",
         StoreKind::Ca => "CA",
@@ -35,11 +53,7 @@ fn open(store: SystemStore, readonly: bool) -> Result<OpenStore> {
     .chain(std::iter::once(0))
     .collect();
 
-    let mut flags = CERT_STORE_OPEN_EXISTING_FLAG.0
-        | match store.location {
-            Location::CurrentUser => CERT_SYSTEM_STORE_CURRENT_USER,
-            Location::LocalMachine => CERT_SYSTEM_STORE_LOCAL_MACHINE,
-        };
+    let mut flags = CERT_STORE_OPEN_EXISTING_FLAG.0 | location_flag;
     if readonly {
         flags |= CERT_STORE_READONLY_FLAG.0;
     }
@@ -62,26 +76,51 @@ fn open(store: SystemStore, readonly: bool) -> Result<OpenStore> {
     Ok(OpenStore(handle))
 }
 
+/// Append every parseable certificate in `handle` to `out`.
+fn enumerate(handle: &OpenStore, out: &mut Vec<InstalledCert>) {
+    let mut ctx: *const CERT_CONTEXT = std::ptr::null();
+    loop {
+        // Passing the previous context frees it; the loop ends with null.
+        ctx = unsafe { CertEnumCertificatesInStore(handle.0, Some(ctx)) };
+        if ctx.is_null() {
+            break;
+        }
+        let der = unsafe {
+            std::slice::from_raw_parts((*ctx).pbCertEncoded, (*ctx).cbCertEncoded as usize)
+        };
+        // Some stores contain non-X.509 oddities; skip anything unparseable.
+        if let Ok(info) = CertInfo::from_der(der) {
+            out.push(InstalledCert {
+                subject: info.subject,
+                sha1: info.sha1,
+                not_after: info.not_after,
+            });
+        }
+    }
+}
+
 impl TrustStore for WindowsStore {
     fn list(&self, store: SystemStore) -> Result<Vec<InstalledCert>> {
-        let handle = open(store, true)?;
         let mut out = Vec::new();
-        let mut ctx: *const CERT_CONTEXT = std::ptr::null();
-        loop {
-            ctx = unsafe { CertEnumCertificatesInStore(handle.0, Some(ctx)) };
-            if ctx.is_null() {
-                break;
-            }
-            let der = unsafe {
-                std::slice::from_raw_parts((*ctx).pbCertEncoded, (*ctx).cbCertEncoded as usize)
-            };
-            // Some stores contain non-X.509 oddities; skip anything unparseable.
-            if let Ok(info) = CertInfo::from_der(der) {
-                out.push(InstalledCert {
-                    subject: info.subject,
-                    sha1: info.sha1,
-                    not_after: info.not_after,
-                });
+        enumerate(&open(store, true)?, &mut out);
+        // Machine-wide trust also comes from Group Policy and the Enterprise
+        // (AD) store. Count those as present so a GPO-provisioned machine is
+        // not told its DoD roots are missing; they are read-only to Fossroot,
+        // and removal still only touches the registry store opened above.
+        if store.location == Location::LocalMachine {
+            for flag in [
+                CERT_SYSTEM_STORE_LOCAL_MACHINE_GROUP_POLICY,
+                CERT_SYSTEM_STORE_LOCAL_MACHINE_ENTERPRISE,
+            ] {
+                if let Ok(h) = open_at(store, flag, true) {
+                    let mut extra = Vec::new();
+                    enumerate(&h, &mut extra);
+                    for c in extra {
+                        if !out.iter().any(|o: &InstalledCert| o.sha1 == c.sha1) {
+                            out.push(c);
+                        }
+                    }
+                }
             }
         }
         Ok(out)
@@ -127,13 +166,27 @@ impl TrustStore for WindowsStore {
     }
 
     fn probe_write(&self, store: SystemStore) -> Result<()> {
+        // Opening HKLM's store "for write" succeeds without admin; only the
+        // first add/delete fails. Check the token instead, so the user gets
+        // the explanation before any change is planned.
+        if store.location == Location::LocalMachine && !is_elevated() {
+            return Err(Error::Store(
+                "administrator rights are required for the Local Machine store".into(),
+            ));
+        }
         open(store, false).map(|_| ())
     }
 }
 
 /// True when the current process token is elevated (running as Administrator).
+/// A process's elevation never changes, so the answer is computed once.
 pub fn is_elevated() -> bool {
-    use windows::Win32::Foundation::HANDLE;
+    static ELEVATED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ELEVATED.get_or_init(query_elevated)
+}
+
+fn query_elevated() -> bool {
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
     use windows::Win32::Security::{
         GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
     };
@@ -152,6 +205,7 @@ pub fn is_elevated() -> bool {
             std::mem::size_of::<TOKEN_ELEVATION>() as u32,
             &mut len,
         );
+        let _ = CloseHandle(token);
         ok.is_ok() && elevation.TokenIsElevated != 0
     }
 }

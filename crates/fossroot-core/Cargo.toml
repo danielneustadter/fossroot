@@ -9,7 +9,7 @@ authors.workspace = true
 
 [dependencies]
 ureq = { version = "2", default-features = false, features = ["tls"] }
-zip = { version = "2", default-features = false, features = ["deflate"] }
+zip = { version = "9", default-features = false, features = ["deflate"] }
 cms = "0.2"
 x509-cert = "0.2"
 der = { version = "0.7", features = ["alloc", "oid"] }
@@ -43,4 +43,4 @@ core-foundation = "0.10"
 core-foundation-sys = "0.8"
 
 [dev-dependencies]
-zip = { version = "2", default-features = false, features = ["deflate"] }
+zip = { version = "9", default-features = false, features = ["deflate"] }
