@@ -1,0 +1,79 @@
+name: macOS trust-settings probe (temporary)
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    env:
+      DOD_ZIP: crates/fossroot-core/tests/fixtures/unclass-certificates_pkcs7_DoD.zip
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo build --release --locked -p fossroot
+      - name: Probe
+        run: |
+          set -uxo pipefail
+          bin=target/release/fossroot
+          cat > spawner.c <<'EOF'
+          #include <spawn.h>
+          #include <stdio.h>
+          #include <stdlib.h>
+          #include <string.h>
+          #include <dlfcn.h>
+          #include <sys/wait.h>
+          extern char **environ;
+          int main(int argc, char **argv) {
+            int disclaim = argc > 1 && strcmp(argv[1], "--disclaim") == 0;
+            char **args = argv + 1 + disclaim;
+            posix_spawnattr_t attr; posix_spawnattr_init(&attr);
+            if (disclaim) {
+              int (*f)(posix_spawnattr_t *, int) =
+                (int (*)(posix_spawnattr_t *, int))dlsym(RTLD_DEFAULT, "responsibility_spawnattrs_setdisclaim");
+              if (!f) { fprintf(stderr, "no setdisclaim symbol\n"); return 3; }
+              f(&attr, 1);
+            }
+            pid_t pid; int rc = posix_spawn(&pid, args[0], NULL, &attr, args, environ);
+            if (rc) { fprintf(stderr, "spawn failed %d\n", rc); return 4; }
+            int st; waitpid(pid, &st, 0);
+            return WIFEXITED(st) ? WEXITSTATUS(st) : 5;
+          }
+          EOF
+          cc -O2 -o spawner spawner.c
+          codesign -dv ./spawner 2>&1 | grep -i signature || true
+          codesign -dv $bin 2>&1 | grep -i signature || true
+
+          probe() {  # name, command...
+            local name=$1; shift
+            "$@" </dev/null > "probe-$name.txt" 2>&1 &
+            local pid=$!
+            for _ in $(seq 1 60); do kill -0 "$pid" 2>/dev/null || break; sleep 1; done
+            if kill -0 "$pid" 2>/dev/null; then
+              echo "PROBE $name: HUNG"
+              sudo pkill -f "remove-trusted-cert" || true; sudo pkill -x spawner || true
+              sleep 2
+            else
+              wait "$pid"; echo "PROBE $name: exit $?"
+            fi
+            cat "probe-$name.txt"
+          }
+
+          sudo security authorizationdb read com.apple.trust-settings.admin
+          sudo $bin install --machine --offline "$DOD_ZIP" --yes > /dev/null
+          $bin export --offline "$DOD_ZIP" --out exported > /dev/null
+          ls exported | grep Root
+          probe shell        sudo /usr/bin/security remove-trusted-cert -d exported/DoD_Root_CA_3.cer
+          probe unsigned     sudo ./spawner /usr/bin/security remove-trusted-cert -d exported/DoD_Root_CA_4.cer
+          probe disclaim     sudo ./spawner --disclaim /usr/bin/security remove-trusted-cert -d exported/DoD_Root_CA_5.cer
+          probe fossroot     sudo $bin remove --machine --offline "$DOD_ZIP" --yes
+          sudo security dump-trust-settings -d 2>&1 | grep -E 'Cert|DoD' || true
