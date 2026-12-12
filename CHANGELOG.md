@@ -22,6 +22,12 @@ unchanged.
 - **macOS: "already in the keychain" is detected by error code**
   (`errSecDuplicateItem`) instead of by matching English error text, which
   could fail on other system languages.
+- **macOS: `sudo fossroot remove --machine` no longer hangs without a
+  display.** Removing a root's admin trust settings through the Security
+  API makes macOS ask the person at the screen to approve, even for root, so
+  over ssh, MDM, or CI the command waited forever. Fossroot now removes
+  admin trust settings with Apple's `security remove-trusted-cert -d`, which
+  needs no prompt when run as root.
 - **Linux: a failed `update-ca-certificates` / `update-ca-trust` is retried.**
   If the rebuild of the system trust bundle failed (or was interrupted),
   every later run saw the certificate files in place, reported them
