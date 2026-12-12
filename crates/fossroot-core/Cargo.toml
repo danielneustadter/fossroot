@@ -12,11 +12,11 @@ rust-version.workspace = true
 ureq = { version = "2", default-features = false, features = ["tls"] }
 zip = { version = "9", default-features = false, features = ["deflate"] }
 cms = "0.2"
-x509-cert = "0.2"
-der = { version = "0.7", features = ["alloc", "oid"] }
+x509-cert = "0.3"
+der = { version = "0.8", features = ["alloc", "oid"] }
 rsa = { version = "0.10", default-features = false, features = ["std", "encoding", "pkcs1v15"] }
-p256 = { version = "0.13", features = ["ecdsa"] }
-p384 = { version = "0.13", features = ["ecdsa"] }
+p256 = { version = "0.14", features = ["ecdsa"] }
+p384 = { version = "0.14", features = ["ecdsa"] }
 ecdsa = { version = "0.16", features = ["der", "verifying"] }
 sha1 = { version = "0.11", features = ["oid"] }
 sha2 = { version = "0.11", features = ["oid"] }
