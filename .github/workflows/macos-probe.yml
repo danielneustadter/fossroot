@@ -21,66 +21,49 @@ jobs:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo build --release --locked -p fossroot
-      - run: cargo build --release --locked -p fossroot-core --example trust_probe
       - name: Probe
         run: |
           set -uxo pipefail
           bin=target/release/fossroot
-          cat > spawner.c <<'EOF'
-          #include <spawn.h>
-          #include <stdio.h>
-          #include <stdlib.h>
-          #include <string.h>
-          #include <dlfcn.h>
-          #include <sys/wait.h>
-          extern char **environ;
-          int main(int argc, char **argv) {
-            int disclaim = argc > 1 && strcmp(argv[1], "--disclaim") == 0;
-            char **args = argv + 1 + disclaim;
-            posix_spawnattr_t attr; posix_spawnattr_init(&attr);
-            if (disclaim) {
-              int (*f)(posix_spawnattr_t *, int) =
-                (int (*)(posix_spawnattr_t *, int))dlsym(RTLD_DEFAULT, "responsibility_spawnattrs_setdisclaim");
-              if (!f) { fprintf(stderr, "no setdisclaim symbol\n"); return 3; }
-              f(&attr, 1);
-            }
-            pid_t pid; int rc = posix_spawn(&pid, args[0], NULL, &attr, args, environ);
-            if (rc) { fprintf(stderr, "spawn failed %d\n", rc); return 4; }
-            int st; waitpid(pid, &st, 0);
-            return WIFEXITED(st) ? WEXITSTATUS(st) : 5;
-          }
-          EOF
-          cc -O2 -o spawner spawner.c
-          codesign -dv ./spawner 2>&1 | grep -i signature || true
-          codesign -dv $bin 2>&1 | grep -i signature || true
-
           probe() {  # name, command...
             local name=$1; shift
             "$@" </dev/null > "probe-$name.txt" 2>&1 &
             local pid=$!
-            for _ in $(seq 1 60); do kill -0 "$pid" 2>/dev/null || break; sleep 1; done
+            for _ in $(seq 1 45); do kill -0 "$pid" 2>/dev/null || break; sleep 1; done
             if kill -0 "$pid" 2>/dev/null; then
               echo "PROBE $name: HUNG"
-              sudo pkill -f "remove-trusted-cert" || true; sudo pkill -x spawner || true
+              sudo pkill -f "trusted-cert|trust-settings" || true
               sleep 2
             else
               wait "$pid"; echo "PROBE $name: exit $?"
             fi
             cat "probe-$name.txt"
           }
+          trust() { sudo security dump-trust-settings -d 2>&1 | grep -E '^Cert|No Trust' || true; }
 
-          sudo security authorizationdb read com.apple.trust-settings.admin
+          ls -la "/Library/Security/Trust Settings/" || true
+          trust
           sudo $bin install --machine --offline "$DOD_ZIP" --yes > /dev/null
           $bin export --offline "$DOD_ZIP" --out exported > /dev/null
-          ls exported | grep Root
-          p=target/release/examples/trust_probe
-          codesign -dv $p 2>&1 | grep -i signature || true
-          probe rs-spawn     sudo $p spawn     exported/DoD_Root_CA_3.cer
-          probe rs-inherit   sudo $p inherit   exported/DoD_Root_CA_4.cer
-          probe rs-trustread sudo $p trustread exported/DoD_Root_CA_5.cer
-          probe rs-keychain  sudo $p keychain  exported/DoD_Root_CA_6.cer
-          sudo security dump-trust-settings -d 2>&1 | grep -E 'Cert|DoD' || true
-          # Same again on a fresh install, from the shell, as the control.
+          ls -la "/Library/Security/Trust Settings/" || true
+          trust
+          # Order: 6 first this time, 5 last.
+          probe r6 sudo security remove-trusted-cert -d exported/DoD_Root_CA_6.cer
+          probe r3 sudo security remove-trusted-cert -d exported/DoD_Root_CA_3.cer
+          probe r4 sudo security remove-trusted-cert -d exported/DoD_Root_CA_4.cer
+          trust
+          probe r5-last sudo security remove-trusted-cert -d exported/DoD_Root_CA_5.cer
+          trust
+          # Workarounds for the last entry, if it hung.
+          probe last-deny  sudo security add-trusted-cert -d -r deny -k /Library/Keychains/System.keychain exported/DoD_Root_CA_5.cer
+          trust
+          printf '<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n<plist version="1.0"><dict><key>trustList</key><dict/><key>trustVersion</key><integer>1</integer></dict></plist>\n' > empty.plist
+          probe import-empty sudo security trust-settings-import -d empty.plist
+          trust
+          ls -la "/Library/Security/Trust Settings/" || true
+          # Does a fresh round still behave? Install, then remove with a
+          # non-DoD placeholder kept: is it only the last entry?
           sudo $bin install --machine --offline "$DOD_ZIP" --yes > /dev/null
-          probe shell        sudo /usr/bin/security remove-trusted-cert -d exported/DoD_Root_CA_3.cer
-          probe shell-tmp    sudo sh -c 'cp exported/DoD_Root_CA_4.cer "$(getconf DARWIN_USER_TEMP_DIR)x.cer" && /usr/bin/security remove-trusted-cert -d "$(getconf DARWIN_USER_TEMP_DIR)x.cer"'
+          trust
+          probe fossroot-remove sudo $bin remove --machine --offline "$DOD_ZIP" --yes
+          trust

@@ -178,3 +178,44 @@ pub fn to_pem(der: &[u8]) -> String {
     out.push_str("-----END CERTIFICATE-----\n");
     out
 }
+
+/// Decode every `CERTIFICATE` block in concatenated PEM text, as produced by
+/// `security find-certificate -a -p`. Blocks that fail to decode are skipped.
+pub fn pem_certificates(text: &str) -> Vec<Vec<u8>> {
+    use base64::Engine;
+    let mut out = Vec::new();
+    let mut body: Option<String> = None;
+    for line in text.lines().map(str::trim) {
+        if line == "-----BEGIN CERTIFICATE-----" {
+            body = Some(String::new());
+        } else if line == "-----END CERTIFICATE-----" {
+            if let Some(b64) = body.take() {
+                if let Ok(der) = base64::engine::general_purpose::STANDARD.decode(b64) {
+                    out.push(der);
+                }
+            }
+        } else if let Some(b64) = body.as_mut() {
+            b64.push_str(line);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod pem_tests {
+    use super::*;
+
+    #[test]
+    fn pem_certificates_roundtrips_concatenated_blocks() {
+        let text = format!(
+            "noise\n{}{}\r\n-----BEGIN CERTIFICATE-----\n!!!not base64\n-----END CERTIFICATE-----\n",
+            to_pem(&[1, 2, 3]),
+            to_pem(&[0xAB; 100]).replace('\n', "\r\n"),
+        );
+        assert_eq!(
+            pem_certificates(&text),
+            vec![vec![1, 2, 3], vec![0xAB; 100]]
+        );
+        assert!(pem_certificates("").is_empty());
+    }
+}
