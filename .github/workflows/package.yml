@@ -358,6 +358,32 @@ jobs:
           jq -e '.local_machine.missing == 0' status.json
           sudo $bin install --machine --offline "$DOD_ZIP" --yes > out.txt
           grep -q "Nothing to do" out.txt
+      - name: System keychain removal (root)
+        timeout-minutes: 10
+        run: |
+          set -euxo pipefail
+          bin=target/release/fossroot
+          sudo $bin remove --machine --offline "$DOD_ZIP" --yes > out.txt 2>&1 &
+          pid=$!
+          for _ in $(seq 1 90); do kill -0 "$pid" 2>/dev/null || break; sleep 1; done
+          if kill -0 "$pid" 2>/dev/null; then
+            echo "::error::remove --machine still running after 90s"
+            cat out.txt
+            ps axo pid,ppid,user,comm | grep -i -E 'fossroot|SecurityAgent|authorizationhost|authd' || true
+            child=$(pgrep -x fossroot | tail -n1)
+            sudo sample "$child" 3 -file sample.txt || true
+            sudo cat sample.txt | head -n 200 || true
+            sudo log show --last 3m --style compact \
+              --predicate 'process == "authd" OR process == "securityd" OR process == "trustd" OR process == "fossroot"' \
+              | tail -n 80 || true
+            sudo kill "$child" || true
+            exit 1
+          fi
+          wait "$pid"
+          cat out.txt
+          $bin status --offline "$DOD_ZIP" --json > status.json
+          jq -e '.local_machine.installed == 0' status.json
+          if security find-certificate -c "DoD Root CA 3" /Library/Keychains/System.keychain; then exit 1; fi
       - name: Login-keychain roundtrip (intermediate CA only, no trust prompt)
         env:
           FOSSROOT_STORE_TEST: "1"
