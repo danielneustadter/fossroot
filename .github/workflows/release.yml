@@ -1,46 +1,74 @@
 name: Release
 
-# Cut a release by pushing a v* tag. Each platform job builds its artifacts,
-# smoke-tests them, and attaches them to the GitHub release; the jobs are
-# independent so one platform failing never blocks the others.
+# Cut a release by pushing a vX.Y.Z tag.
 #
-#   Windows : fossroot-<v>-windows-{x86_64,arm64}.exe (+ .sha256)
-#   macOS   : Fossroot-<v>-macos-universal.{dmg,zip}  (+ SHA256SUMS.macos)
-#   Linux   : AppImage, .deb, .rpm for x86_64 and aarch64 (+ SHA256SUMS.linux-<arch>)
+#   check-version : the tag must equal the version in Cargo.toml, flake.nix and
+#                   the newest <release> in the AppStream metainfo.
+#   windows/macos/linux : build and smoke-test with read-only permissions and
+#                   upload their files as workflow artifacts.
+#   publish       : the only job that can write to the repository. Downloads
+#                   every artifact, re-checks the checksums, writes build
+#                   provenance attestations, and creates the GitHub release.
+#
+# Files attached to the release:
+#   Windows : fossroot-<v>-windows-{x86_64,arm64}.exe       (GUI app)
+#             fossroot-cli-<v>-windows-{x86_64,arm64}.exe   (console CLI)
+#             each with .sha256, plus SHA256SUMS.windows
+#   macOS   : Fossroot-<v>-macos-universal.{dmg,zip}       (+ SHA256SUMS.macos)
+#   Linux   : AppImage, .deb, .rpm for x86_64 and aarch64   (+ SHA256SUMS.linux-<arch>)
+#
+# A platform build failing blocks the release: use "Re-run failed jobs" and
+# publish runs once everything is green. No build cache is used here, so a
+# poisoned cache from another workflow can never reach a release binary.
+# Verify a download's provenance with:
+#   gh attestation verify <file> --repo danielneustadter/fossroot
 
 on:
   push:
     tags: ["v*"]
 
 permissions:
-  contents: write
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
 
 jobs:
-  # Creates the release first with the CHANGELOG section as its body, so the
-  # platform jobs only attach files.
-  create-release:
+  check-version:
     runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.check.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
-      - name: Extract release notes from CHANGELOG.md
-        run: |
-          ver="${GITHUB_REF_NAME#v}"
-          awk -v ver="$ver" '
-            /^## \[/ { if (found) exit; if (index($0, "[" ver "]")) { found=1; next } }
-            found { print }
-          ' CHANGELOG.md > RELEASE_NOTES.md
-          if [ ! -s RELEASE_NOTES.md ]; then
-            echo "No CHANGELOG section for $ver; release notes will be auto-generated." > RELEASE_NOTES.md
-          fi
-          cat RELEASE_NOTES.md
-      - uses: softprops/action-gh-release@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          name: Fossroot ${{ github.ref_name }}
-          body_path: RELEASE_NOTES.md
-          generate_release_notes: true
+          persist-credentials: false
+      - name: Tag, Cargo.toml, flake.nix and metainfo agree
+        id: check
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::tag '$TAG' is not of the form vX.Y.Z"; exit 1
+          fi
+          want="${TAG#v}"
+          cargo_v="$(sed -n '/^\[workspace\.package\]/,/^\[/{s/^version *= *"\([^"]*\)".*/\1/p;}' Cargo.toml | head -n1)"
+          flake_v="$(sed -n 's/^ *version *= *"\([^"]*\)";.*/\1/p' flake.nix | head -n1)"
+          meta_v="$(grep -o '<release [^>]*version="[^"]*"' packaging/linux/com.fossroot.Fossroot.metainfo.xml \
+                    | sed 's/.*version="\([^"]*\)"/\1/' | sort -V | tail -n1)"
+          echo "tag=$want Cargo.toml=$cargo_v flake.nix=$flake_v metainfo=$meta_v"
+          bad=0
+          for pair in "Cargo.toml:$cargo_v" "flake.nix:$flake_v" "metainfo.xml:$meta_v"; do
+            if [[ "${pair#*:}" != "$want" ]]; then
+              echo "::error file=${pair%%:*}::version '${pair#*:}' does not match tag $TAG"
+              bad=1
+            fi
+          done
+          if [[ $bad != 0 ]]; then exit 1; fi
+          echo "version=$want" >> "$GITHUB_OUTPUT"
 
   windows:
-    needs: create-release
+    needs: check-version
     strategy:
       fail-fast: false
       matrix:
@@ -50,49 +78,76 @@ jobs:
           - target: aarch64-pc-windows-msvc
             label: arm64
     runs-on: windows-latest
+    env:
+      VERSION: ${{ needs.check-version.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1 (no semver tags upstream)
+        with:
+          toolchain: stable
           targets: ${{ matrix.target }}
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: ${{ matrix.target }}
-      - run: cargo build --release -p fossroot --target ${{ matrix.target }}
-      - name: Stage artifact and checksum
+      # Builds both fossroot.exe (GUI subsystem) and fossroot-cli.exe (console).
+      - run: cargo build --release --locked -p fossroot --features fossroot/cli-bin --target ${{ matrix.target }}
+      - name: Stage artifacts and checksums
         shell: pwsh
         run: |
-          $v = (Select-String -Path Cargo.toml -Pattern '^version = "(.*)"' | Select-Object -First 1).Matches.Groups[1].Value
+          $ErrorActionPreference = 'Stop'
           New-Item -ItemType Directory -Force dist | Out-Null
-          $name = "fossroot-$v-windows-${{ matrix.label }}.exe"
-          Copy-Item "target/${{ matrix.target }}/release/fossroot.exe" "dist/$name"
-          $hash = (Get-FileHash "dist/$name" -Algorithm SHA256).Hash.ToLower()
-          "$hash  $name" | Out-File -Encoding ascii "dist/$name.sha256"
+          foreach ($bin in 'fossroot', 'fossroot-cli') {
+            $name = "$bin-$env:VERSION-windows-${{ matrix.label }}.exe"
+            Copy-Item "target/${{ matrix.target }}/release/$bin.exe" "dist/$name"
+            $hash = (Get-FileHash "dist/$name" -Algorithm SHA256).Hash.ToLower()
+            # LF line ending so `sha256sum -c` accepts it.
+            [IO.File]::WriteAllText("$PWD/dist/$name.sha256", "$hash  $name`n")
+          }
           Get-ChildItem dist
-      - name: Smoke test
-        # The exe uses the GUI subsystem, so stdout only appears via the
-        # attached console; treat this as advisory.
+      - name: Smoke test (fails the release)
         if: matrix.label == 'x86_64'
-        continue-on-error: true
-        shell: cmd
-        run: for %%f in (dist\*.exe) do %%f --version
-      - uses: softprops/action-gh-release@v2
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $cli = "dist/fossroot-cli-$env:VERSION-windows-x86_64.exe"
+          $gui = "dist/fossroot-$env:VERSION-windows-x86_64.exe"
+          $zip = 'crates/fossroot-core/tests/fixtures/unclass-certificates_pkcs7_DoD.zip'
+
+          & $cli --version
+          if ($LASTEXITCODE -ne 0) { throw "fossroot-cli --version exited $LASTEXITCODE" }
+          & $cli verify $zip
+          if ($LASTEXITCODE -ne 0) { throw "fossroot-cli verify exited $LASTEXITCODE" }
+
+          # The GUI-subsystem exe: with stdout redirected the caller waits,
+          # so the exit code is real.
+          $p = Start-Process -FilePath $gui -ArgumentList 'verify', $zip -Wait -PassThru `
+                 -NoNewWindow -RedirectStandardOutput gui-verify.txt
+          Get-Content gui-verify.txt
+          if ($p.ExitCode -ne 0) { throw "fossroot.exe verify exited $($p.ExitCode)" }
+          if (-not (Select-String -Path gui-verify.txt -Pattern 'OK: bundle verified' -SimpleMatch -Quiet)) {
+            throw 'fossroot.exe verify printed no OK line'
+          }
+          exit 0
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          files: dist/*
+          name: release-windows-${{ matrix.label }}
+          path: dist/*
+          if-no-files-found: error
 
   macos:
-    needs: create-release
+    needs: check-version
     runs-on: macos-latest
     env:
       MACOSX_DEPLOYMENT_TARGET: "11.0"
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1 (no semver tags upstream)
+        with:
+          toolchain: stable
           targets: aarch64-apple-darwin, x86_64-apple-darwin
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo build --release -p fossroot --target aarch64-apple-darwin
-      - run: cargo build --release -p fossroot --target x86_64-apple-darwin
+      - run: cargo build --release --locked -p fossroot --target aarch64-apple-darwin
+      - run: cargo build --release --locked -p fossroot --target x86_64-apple-darwin
       - name: Create universal binary
         run: |
           mkdir -p target/universal
@@ -104,20 +159,25 @@ jobs:
         run: bash packaging/macos/build-app.sh target/universal/fossroot
       - name: Smoke test
         run: |
+          set -euxo pipefail
           dist/Fossroot.app/Contents/MacOS/fossroot --version
+          dist/Fossroot.app/Contents/MacOS/fossroot verify \
+            crates/fossroot-core/tests/fixtures/unclass-certificates_pkcs7_DoD.zip
           codesign --verify --deep --strict dist/Fossroot.app
           hdiutil verify dist/Fossroot-*.dmg
           cat dist/SHA256SUMS.macos
-      - uses: softprops/action-gh-release@v2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          files: |
+          name: release-macos
+          if-no-files-found: error
+          path: |
             dist/Fossroot-*.dmg
             dist/Fossroot-*.zip
             dist/SHA256SUMS.macos
 
   # ubuntu-22.04 keeps the glibc floor low for the AppImage.
   linux:
-    needs: create-release
+    needs: check-version
     strategy:
       fail-fast: false
       matrix:
@@ -128,16 +188,17 @@ jobs:
             arch: aarch64
     runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          key: ${{ matrix.arch }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1 (no semver tags upstream)
+        with:
+          toolchain: stable
       # Prebuilt cargo-deb/generate-rpm binaries need a newer glibc than
-      # ubuntu-22.04 ships, so compile them; rust-cache keeps ~/.cargo/bin warm.
+      # ubuntu-22.04 ships, so compile them, at pinned versions.
       - name: Install packaging tools
-        run: cargo install cargo-deb cargo-generate-rpm --locked
-      - run: cargo build --release -p fossroot
+        run: cargo install --locked cargo-deb@3.8.0 cargo-generate-rpm@0.21.1
+      - run: cargo build --release --locked -p fossroot
       - name: Generate completions and man pages
         run: |
           mkdir -p target/gen/completions target/gen/man
@@ -152,19 +213,72 @@ jobs:
           cargo generate-rpm -p crates/fossroot
       - name: Smoke test
         run: |
+          set -euxo pipefail
           ./dist/Fossroot-*-${{ matrix.arch }}.AppImage --appimage-extract-and-run --version
+          ./dist/Fossroot-*-${{ matrix.arch }}.AppImage --appimage-extract-and-run verify \
+            crates/fossroot-core/tests/fixtures/unclass-certificates_pkcs7_DoD.zip
           sudo apt-get install -y ./target/debian/fossroot_*.deb
           fossroot --version
-      - name: Compute SHA-256s
+      - name: Stage release files and SHA-256s
         run: |
-          for f in dist/Fossroot-*.AppImage target/debian/*.deb target/generate-rpm/*.rpm; do
-            (cd "$(dirname "$f")" && sha256sum "$(basename "$f")")
-          done > dist/SHA256SUMS.linux-${{ matrix.arch }}
-          cat dist/SHA256SUMS.linux-${{ matrix.arch }}
-      - uses: softprops/action-gh-release@v2
+          set -euo pipefail
+          mkdir -p release
+          cp dist/Fossroot-*-${{ matrix.arch }}.AppImage target/debian/*.deb target/generate-rpm/*.rpm release/
+          (cd release && sha256sum -- * > SHA256SUMS.linux-${{ matrix.arch }})
+          cat release/SHA256SUMS.linux-${{ matrix.arch }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          files: |
-            dist/Fossroot-*.AppImage
-            target/debian/*.deb
-            target/generate-rpm/*.rpm
-            dist/SHA256SUMS.linux-${{ matrix.arch }}
+          name: release-linux-${{ matrix.arch }}
+          path: release/*
+          if-no-files-found: error
+
+  publish:
+    needs: [check-version, windows, macos, linux]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # create the release and upload its files
+      id-token: write # sign build provenance (Sigstore)
+      attestations: write # store the attestations
+    env:
+      VERSION: ${{ needs.check-version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+      - name: Re-check checksums and write SHA256SUMS.windows
+        run: |
+          set -euxo pipefail
+          cd dist
+          for f in *.sha256; do sha256sum -c "$f"; done
+          sha256sum -c SHA256SUMS.macos
+          sha256sum -c SHA256SUMS.linux-x86_64
+          sha256sum -c SHA256SUMS.linux-aarch64
+          sha256sum -- fossroot-*-windows-*.exe > SHA256SUMS.windows
+          test "$(wc -l < SHA256SUMS.windows)" -eq 4
+          cat SHA256SUMS.windows
+          ls -l
+      - name: Extract release notes from CHANGELOG.md
+        run: |
+          awk -v ver="$VERSION" '
+            /^## \[/ { if (found) exit; if (index($0, "[" ver "]")) { found=1; next } }
+            found { print }
+          ' CHANGELOG.md > RELEASE_NOTES.md
+          if [ ! -s RELEASE_NOTES.md ]; then
+            echo "No CHANGELOG section for $VERSION; release notes will be auto-generated." > RELEASE_NOTES.md
+          fi
+          cat RELEASE_NOTES.md
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/*
+      - uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
+        with:
+          name: Fossroot ${{ github.ref_name }}
+          body_path: RELEASE_NOTES.md
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: dist/*

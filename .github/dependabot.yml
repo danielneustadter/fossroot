@@ -1,0 +1,26 @@
+version: 2
+updates:
+  # Rust dependencies (Cargo.toml / Cargo.lock). Grouped so the egui stack
+  # moves together and patch/minor bumps arrive as one weekly PR.
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    groups:
+      egui:
+        patterns: ["eframe", "egui*", "epaint*", "emath", "ecolor"]
+      rustcrypto:
+        patterns: ["cms", "x509-cert", "der", "rsa", "p256", "p384", "ecdsa", "sha1", "sha2"]
+      minor-and-patch:
+        update-types: ["minor", "patch"]
+
+  # GitHub Actions: workflows pin full commit SHAs with a "# vX.Y.Z" comment;
+  # Dependabot updates both.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns: ["*"]

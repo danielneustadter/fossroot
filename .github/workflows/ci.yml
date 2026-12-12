@@ -5,23 +5,95 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
 jobs:
   test:
     name: test (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-latest, ubuntu-latest]
+        include:
+          # Windows also builds and tests the console-subsystem fossroot-cli.exe.
+          - os: windows-latest
+            features: --features fossroot/cli-bin
+          - os: macos-latest
+            features: ""
+          - os: ubuntu-latest
+            features: ""
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1 (no semver tags upstream)
+        with:
+          toolchain: stable
           components: clippy, rustfmt
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       # Compiles the platform-specific trust-store backend for this OS
       # (Windows CryptoAPI / macOS Security.framework / Linux ca-certificates).
-      - run: cargo build --workspace
-      - run: cargo test --workspace
-      - run: cargo clippy --workspace --all-targets -- -D warnings
+      # The real DISA bundles under crates/fossroot-core/tests/fixtures make
+      # the verification and tamper tests run here without network access.
+      - run: cargo build --workspace --locked ${{ matrix.features }}
+      - run: cargo test --workspace --locked ${{ matrix.features }}
+      - run: cargo clippy --workspace --all-targets --locked ${{ matrix.features }} -- -D warnings
       - run: cargo fmt --all --check
+      - name: fossroot-cli.exe verifies every vendored bundle (exit codes)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          foreach ($g in 'DoD', 'ECA', 'JITC', 'WCF') {
+            & target/debug/fossroot-cli.exe verify "crates/fossroot-core/tests/fixtures/unclass-certificates_pkcs7_$g.zip"
+            if ($LASTEXITCODE -ne 0) { throw "verify $g exited $LASTEXITCODE" }
+          }
+          # A bundle whose certificate files no longer match the signed
+          # manifest must be rejected with a nonzero exit code.
+          Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
+          Copy-Item crates/fossroot-core/tests/fixtures/unclass-certificates_pkcs7_DoD.zip tampered.zip
+          $z = [IO.Compression.ZipFile]::Open("$PWD/tampered.zip", 'Update')
+          foreach ($e in @($z.Entries | Where-Object Name -like '*.p7b')) {
+            $s = $e.Open(); $ms = [IO.MemoryStream]::new(); $s.CopyTo($ms); $s.Dispose()
+            $b = $ms.ToArray(); $i = [int]($b.Length / 2); $b[$i] = $b[$i] -bxor 1
+            $name = $e.FullName; $e.Delete()
+            $w = $z.CreateEntry($name).Open(); $w.Write($b, 0, $b.Length); $w.Dispose()
+          }
+          $z.Dispose()
+          & target/debug/fossroot-cli.exe verify tampered.zip
+          if ($LASTEXITCODE -eq 0) { throw 'tampered bundle verified' }
+          exit 0
+
+  # Builds with the oldest supported toolchain (rust-version in Cargo.toml).
+  # 1.89 is the highest rust-version declared by any crate in Cargo.lock
+  # (zip 9.x: 1.89; image 0.25.10 and icu 2.x: 1.88; eframe/egui 0.29: 1.79),
+  # so nothing older can build the locked tree. Raise it when a dependency
+  # update does; this job fails until you do.
+  msrv:
+    name: msrv (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Read rust-version from Cargo.toml
+        id: msrv
+        shell: bash
+        run: |
+          v="$(sed -n 's/^rust-version *= *"\([^"]*\)".*/\1/p' Cargo.toml | head -n1)"
+          test -n "$v"
+          echo "rust-version: $v"
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1 (no semver tags upstream)
+        with:
+          toolchain: ${{ steps.msrv.outputs.version }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo check --workspace --all-targets --locked --features fossroot/cli-bin
