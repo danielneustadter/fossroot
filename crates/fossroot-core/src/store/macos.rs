@@ -56,13 +56,18 @@ use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use core_foundation::array::{CFArray, CFArrayRef};
 use core_foundation::base::TCFType;
+use core_foundation::dictionary::CFDictionary;
+use core_foundation::number::CFNumber;
+use core_foundation::string::CFString;
 use core_foundation_sys::base::OSStatus;
 use security_framework::certificate::SecCertificate;
 use security_framework::item::{ItemClass, ItemSearchOptions, Limit, Reference, SearchResult};
 use security_framework::os::macos::keychain::SecKeychain;
-use security_framework::trust_settings::{Domain, TrustSettings, TrustSettingsForCertificate};
+use security_framework::trust_settings::{Domain, TrustSettings};
 use security_framework_sys::base::{errSecDuplicateItem, errSecItemNotFound, SecCertificateRef};
+use security_framework_sys::trust_settings::SecTrustSettingsCopyTrustSettings;
 use security_framework_sys::trust_settings::SecTrustSettingsDomain;
 
 use crate::certs::{hex, pem_certificates, CertInfo};
@@ -97,26 +102,55 @@ struct TrustEntry {
 /// references this enumeration yields are never deleted (see the module
 /// docs).
 fn trust_entries(domain: Domain) -> Result<Vec<TrustEntry>> {
-    let settings = TrustSettings::new(domain);
-    let certs = settings
+    let certs = TrustSettings::new(domain)
         .iter()
         .map_err(|e| Error::Store(format!("read trust settings: {e}")))?;
     Ok(certs
         .filter_map(|cert| {
             let info = CertInfo::from_der(&cert.to_der()).ok()?;
-            let grants = matches!(
-                settings.tls_trust_settings_for_certificate(&cert),
-                Ok(Some(
-                    TrustSettingsForCertificate::TrustRoot
-                        | TrustSettingsForCertificate::TrustAsRoot
-                ))
-            );
             Some(TrustEntry {
                 sha1: info.sha1,
-                grants,
+                grants: grants_trust(&cert, domain),
             })
         })
         .collect())
+}
+
+/// Whether `cert`'s settings in `domain` make it a trust anchor for any use.
+///
+/// An *empty* settings array means "always trust as root" (what
+/// `add-trusted-cert -r trustRoot` without `-p` writes); otherwise any entry
+/// whose result is TrustRoot or TrustAsRoot grants trust, and an entry without
+/// a result defaults to TrustRoot. `unspecified` and `deny` entries do not.
+/// (`TrustSettings::tls_trust_settings_for_certificate` cannot tell an empty
+/// array from an unspecified-only one: it returns `None` for both.)
+fn grants_trust(cert: &SecCertificate, domain: Domain) -> bool {
+    const TRUST_ROOT: i64 = 1; // kSecTrustSettingsResultTrustRoot
+    const TRUST_AS_ROOT: i64 = 2; // kSecTrustSettingsResultTrustAsRoot
+    let mut array: CFArrayRef = std::ptr::null();
+    let status = unsafe {
+        SecTrustSettingsCopyTrustSettings(
+            cert.as_concrete_TypeRef(),
+            SecTrustSettingsDomain::from(domain),
+            &mut array,
+        )
+    };
+    if status != 0 || array.is_null() {
+        return false;
+    }
+    let settings: CFArray<CFDictionary> = unsafe { CFArray::wrap_under_create_rule(array) };
+    if settings.is_empty() {
+        return true;
+    }
+    let result_key = CFString::from_static_string("kSecTrustSettingsResult");
+    settings.iter().any(|entry| {
+        let result = entry
+            .find(result_key.as_CFTypeRef().cast())
+            .map(|n| unsafe { CFNumber::wrap_under_get_rule((*n).cast()) })
+            .and_then(|n| n.to_i64())
+            .unwrap_or(TRUST_ROOT);
+        result == TRUST_ROOT || result == TRUST_AS_ROOT
+    })
 }
 
 /// Thumbprints whose settings in `domain` actually grant trust.
