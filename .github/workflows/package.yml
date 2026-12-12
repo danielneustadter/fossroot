@@ -363,7 +363,23 @@ jobs:
           bin=target/release/fossroot
           # Headless, as root: removing admin trust settings must not wait on
           # a SecurityAgent prompt nobody can answer (this used to block).
-          sudo $bin remove --machine --offline "$DOD_ZIP" --yes </dev/null
+          # Watchdog: if it hangs again, sample the stuck processes and fail.
+          sudo $bin remove --machine --offline "$DOD_ZIP" --yes </dev/null > out.txt 2>&1 &
+          pid=$!
+          for _ in $(seq 1 120); do kill -0 "$pid" 2>/dev/null || break; sleep 1; done
+          if kill -0 "$pid" 2>/dev/null; then
+            echo "::error::remove --machine still running after 120s"
+            cat out.txt
+            ps axo pid,ppid,user,command | grep -E 'fossroot|security|SecurityAgent' | grep -v grep || true
+            for p in $(pgrep -x fossroot) $(pgrep -x security); do
+              sudo sample "$p" 2 -file "sample-$p.txt" >/dev/null 2>&1 || true
+              sudo grep -E '^ +[0-9]+ ' "sample-$p.txt" | grep -v '???' | head -n 40 || true
+            done
+            sudo pkill -x fossroot || true
+            exit 1
+          fi
+          wait "$pid"
+          cat out.txt
           $bin status --offline "$DOD_ZIP" --json > status.json
           jq -e '.local_machine.installed == 0' status.json
           if security find-certificate -c "DoD Root CA 3" /Library/Keychains/System.keychain; then exit 1; fi
