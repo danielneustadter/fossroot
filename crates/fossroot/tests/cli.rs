@@ -29,7 +29,14 @@ fn help_lists_every_user_facing_subcommand() {
     let out = fossroot().arg("--help").output().unwrap();
     assert!(out.status.success());
     let stdout = String::from_utf8_lossy(&out.stdout);
-    for sub in ["status", "install", "remove", "export", "completions"] {
+    for sub in [
+        "status",
+        "install",
+        "remove",
+        "export",
+        "verify",
+        "completions",
+    ] {
         assert!(stdout.contains(sub), "--help is missing '{sub}':\n{stdout}");
     }
     // Packager-only command stays hidden from users.
@@ -66,6 +73,7 @@ fn man_pages_are_written_for_each_subcommand() {
         "fossroot-install.1",
         "fossroot-remove.1",
         "fossroot-export.1",
+        "fossroot-verify.1",
         "fossroot-completions.1",
     ] {
         assert!(dir.join(page).is_file(), "missing man page {page}");
@@ -81,7 +89,7 @@ fn unknown_group_is_rejected_before_any_network_access() {
         .unwrap();
     assert!(!out.status.success());
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("unknown group"), "stderr: {stderr}");
+    assert!(stderr.contains("possible values"), "stderr: {stderr}");
 }
 
 #[test]
@@ -97,4 +105,61 @@ fn offline_garbage_bundle_fails_closed() {
     assert!(!out.status.success(), "garbage input must be rejected");
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("error:"), "stderr: {stderr}");
+}
+
+fn fixture(name: &str) -> std::path::PathBuf {
+    std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../fossroot-core/tests/fixtures")
+        .join(name)
+}
+
+#[test]
+fn verify_subcommand_checks_a_bundle_without_touching_stores() {
+    let out = fossroot()
+        .arg("verify")
+        .arg(fixture("unclass-certificates_pkcs7_DoD.zip"))
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "stdout: {stdout}\nstderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(stdout.contains("pinned DoD PKI roots"), "{stdout}");
+    assert!(
+        stdout.contains("No trust store was read or changed"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.is_ascii(),
+        "CLI output should be plain ASCII for every console code page"
+    );
+}
+
+#[test]
+fn offline_bundle_of_the_wrong_group_is_refused() {
+    let out = fossroot()
+        .args(["--group", "eca", "verify"])
+        .arg(fixture("unclass-certificates_pkcs7_DoD.zip"))
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("--group eca"), "stderr: {stderr}");
+}
+
+#[test]
+fn wcf_bundle_carries_an_interception_warning() {
+    let out = fossroot()
+        .arg("verify")
+        .arg(fixture("unclass-certificates_pkcs7_WCF.zip"))
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("WARNING") && stderr.contains("inspect"),
+        "stderr: {stderr}"
+    );
 }

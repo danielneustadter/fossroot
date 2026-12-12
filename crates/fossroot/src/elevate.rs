@@ -8,8 +8,8 @@
 //!   work ([`relaunch_elevated`]).
 //! - **macOS** and **Linux** can run *one command* as root with a native
 //!   password prompt (`osascript … with administrator privileges`, `pkexec`).
-//!   The GUI runs the equivalent CLI command that way — the same code path a
-//!   terminal user would take with `sudo` — and refreshes when it finishes
+//!   The GUI runs the equivalent CLI command that way (the same code path a
+//!   terminal user would take with `sudo`) and refreshes when it finishes
 //!   ([`run_elevated_cli`]). The GUI itself never runs as root.
 
 use fossroot_core::Group;
@@ -31,16 +31,41 @@ pub const fn can_run_elevated_cli() -> bool {
     cfg!(unix)
 }
 
-/// The path to launch for a re-invocation of this program.
+/// The path to launch for a re-invocation of this program as root.
 ///
 /// Inside an AppImage `current_exe` points into a per-user FUSE mount that a
-/// root process cannot read, so prefer the `APPIMAGE` path the runtime exports.
+/// root process cannot read, so the AppImage file itself must be launched.
+/// `APPIMAGE` is an ordinary environment variable, though: anything running as
+/// this user could point it at another program and have the password prompt
+/// run that as root. So it is honored only when this process really is
+/// running from an AppImage mount (`current_exe` inside `APPDIR`) and the
+/// file it names is a regular file owned by this user or root.
 #[cfg(unix)]
 fn self_path() -> Result<std::path::PathBuf, String> {
-    if let Some(appimage) = std::env::var_os("APPIMAGE") {
-        return Ok(appimage.into());
+    let exe = std::env::current_exe().map_err(|e| format!("cannot locate own executable: {e}"))?;
+    #[cfg(target_os = "linux")]
+    {
+        if let (Some(appimage), Some(appdir)) =
+            (std::env::var_os("APPIMAGE"), std::env::var_os("APPDIR"))
+        {
+            use std::os::unix::fs::MetadataExt;
+            let appimage = std::path::PathBuf::from(appimage);
+            let inside_mount = exe.starts_with(std::path::Path::new(&appdir));
+            let meta = std::fs::metadata(&appimage)
+                .map_err(|e| format!("APPIMAGE {}: {e}", appimage.display()))?;
+            // SAFETY: geteuid has no preconditions and cannot fail.
+            let uid = unsafe { libc::geteuid() };
+            let owner_ok = meta.uid() == uid || meta.uid() == 0;
+            if inside_mount && appimage.is_absolute() && meta.is_file() && owner_ok {
+                return Ok(appimage);
+            }
+            return Err(format!(
+                "refusing to elevate: APPIMAGE={} does not look like the running AppImage",
+                appimage.display()
+            ));
+        }
     }
-    std::env::current_exe().map_err(|e| format!("cannot locate own executable: {e}"))
+    Ok(exe)
 }
 
 /// Run `fossroot <args>` as root via the platform's graphical authorization
@@ -54,7 +79,8 @@ pub fn run_elevated_cli(args: &[String]) -> Result<String, String> {
         .map(|a| format!("'{}'", a.replace('\'', "'\\''")))
         .collect::<Vec<_>>()
         .join(" ");
-    // AppleScript string literal: escape backslash and double quote.
+    // AppleScript string literal: escape backslash and double quote. stderr
+    // is folded into stdout because `do shell script` only returns stdout.
     let script = format!(
         "do shell script \"{} 2>&1\" with administrator privileges",
         shell_cmd.replace('\\', "\\\\").replace('"', "\\\"")
@@ -63,6 +89,10 @@ pub fn run_elevated_cli(args: &[String]) -> Result<String, String> {
         .args(["-e", &script])
         .output()
         .map_err(|e| format!("cannot run osascript: {e}"))?;
+    // osascript reports a dismissed password dialog as error -128.
+    if !out.status.success() && String::from_utf8_lossy(&out.stderr).contains("-128") {
+        return Err("Cancelled: no changes made.".into());
+    }
     finish(out, "sudo fossroot install --machine")
 }
 
@@ -76,6 +106,10 @@ pub fn run_elevated_cli(args: &[String]) -> Result<String, String> {
         .map_err(|e| {
             format!("cannot run pkexec ({e}). Install polkit, or run from a terminal: sudo fossroot install")
         })?;
+    // pkexec: 126 = authorization dismissed or denied, 127 = not authorized.
+    if matches!(out.status.code(), Some(126) | Some(127)) {
+        return Err("Cancelled or not authorized: no changes made.".into());
+    }
     finish(out, "sudo fossroot install")
 }
 
@@ -93,22 +127,17 @@ fn finish(out: std::process::Output, fallback: &str) -> Result<String, String> {
             .trim()
             .to_string())
     } else {
-        let detail = stdout
-            .lines()
+        // The CLI prints failures as "error: …"; prefer that line, from
+        // whichever stream carried it, over the last line of progress output.
+        let all: Vec<&str> = stdout.lines().chain(stderr.lines()).collect();
+        let detail = all
+            .iter()
             .rev()
-            .chain(stderr.lines().rev())
-            .find(|l| !l.trim().is_empty())
-            .unwrap_or("authorization failed")
-            .trim()
-            .to_string();
-        if detail.contains("canceled")
-            || detail.contains("cancelled")
-            || detail.contains("dismissed")
-        {
-            Err("Cancelled — no changes made.".into())
-        } else {
-            Err(format!("{detail} (or run from a terminal: {fallback})"))
-        }
+            .find(|l| l.trim_start().starts_with("error:"))
+            .or_else(|| all.iter().rev().find(|l| !l.trim().is_empty()))
+            .map(|l| l.trim().to_string())
+            .unwrap_or_else(|| "authorization failed".into());
+        Err(format!("{detail} (or run from a terminal: {fallback})"))
     }
 }
 
@@ -117,31 +146,40 @@ pub fn run_elevated_cli(_args: &[String]) -> Result<String, String> {
     Err("use 'Relaunch as admin' on Windows".into())
 }
 
-/// Windows: start a second, elevated copy of the GUI via UAC. The current
-/// instance stays open; the user continues in the elevated one.
+/// Windows: start a second, elevated copy of the GUI via UAC, opened on the
+/// same bundle group. Returns an error if the user declined the UAC prompt or
+/// the launch failed; on success the caller should close this instance.
 #[cfg(windows)]
-pub fn relaunch_elevated() {
+pub fn relaunch_elevated(group: Group) -> Result<(), String> {
     use windows::core::{w, PCWSTR};
     use windows::Win32::UI::Shell::ShellExecuteW;
     use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-    if let Ok(exe) = std::env::current_exe() {
-        let exe_w: Vec<u16> = exe
-            .to_string_lossy()
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect();
-        unsafe {
-            ShellExecuteW(
-                None,
-                w!("runas"),
-                PCWSTR(exe_w.as_ptr()),
-                PCWSTR::null(),
-                PCWSTR::null(),
-                SW_SHOWNORMAL,
-            );
-        }
+    let exe = std::env::current_exe().map_err(|e| format!("cannot locate own executable: {e}"))?;
+    let wide = |s: &str| -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() };
+    let exe_w = wide(&exe.to_string_lossy());
+    let params_w = wide(&format!("gui --group {}", group.token()));
+    let rc = unsafe {
+        ShellExecuteW(
+            None,
+            w!("runas"),
+            PCWSTR(exe_w.as_ptr()),
+            PCWSTR(params_w.as_ptr()),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    // ShellExecute returns a value > 32 on success; 5 (access denied) when
+    // the user clicks No at the UAC prompt.
+    match rc.0 as isize {
+        n if n > 32 => Ok(()),
+        5 => Err("Administrator prompt was declined: nothing changed.".into()),
+        n => Err(format!(
+            "Could not start an elevated copy (ShellExecute error {n})."
+        )),
     }
 }
 
 #[cfg(not(windows))]
-pub fn relaunch_elevated() {}
+pub fn relaunch_elevated(_group: Group) -> Result<(), String> {
+    Err("not supported on this platform".into())
+}

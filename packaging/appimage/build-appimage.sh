@@ -5,6 +5,7 @@
 #   ARCH=x86_64|aarch64   target arch label (default x86_64)
 #   OUT_DIR=dir           output directory (default <repo>/dist)
 #   APPIMAGETOOL=path     use an existing appimagetool instead of downloading
+#   TOOLS_DIR=dir         where pinned build tools are cached (default <OUT_DIR>/.tools)
 #
 # The AppImage bundles only the fossroot binary plus desktop integration
 # (desktop entry, icons, AppStream metainfo). Fossroot links against the
@@ -24,7 +25,7 @@ if [[ ! -x "$bin" ]]; then
   exit 1
 fi
 
-# Version from the workspace manifest — no need to execute the binary, which
+# Version from the workspace manifest: no need to execute the binary, which
 # may be for a foreign arch.
 version="$(grep -m1 '^version' "$repo/Cargo.toml" | cut -d'"' -f2)"
 
@@ -49,24 +50,72 @@ cp "$repo/packaging/linux/$appid.desktop" "$appdir/"
 cp "$repo/assets/icon/fossroot-256.png" "$appdir/$appid.png"
 ln -sf "$appid.png" "$appdir/.DirIcon"
 
-# appimagetool: use $APPIMAGETOOL, then PATH, then download the pinned
-# 1.9.1 release from the official AppImage project.
+# Build tools are downloaded from fixed release URLs and checked against
+# pinned SHA-256s before anything is executed or embedded. Bumping a version
+# means updating the URL and the hashes together (the GitHub release page
+# lists each asset's sha256 digest).
+#
+#   appimagetool 1.9.1   https://github.com/AppImage/appimagetool/releases/tag/1.9.1
+#   type2-runtime        https://github.com/AppImage/type2-runtime/releases/tag/20251108
+#     (the runtime is the ELF stub prepended to every AppImage; without
+#     --runtime-file appimagetool would fetch the moving "continuous" build)
+appimagetool_url="https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-$arch.AppImage"
+runtime_url="https://github.com/AppImage/type2-runtime/releases/download/20251108/runtime-$arch"
+case "$arch" in
+  x86_64)
+    appimagetool_sha256="ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0"
+    runtime_sha256="2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d"
+    ;;
+  aarch64)
+    appimagetool_sha256="f0837e7448a0c1e4e650a93bb3e85802546e60654ef287576f46c71c126a9158"
+    runtime_sha256="00cbdfcf917cc6c0ff6d3347d59e0ca1f7f45a6df1a428a0d6d8a78664d87444"
+    ;;
+  *)
+    echo "error: unsupported ARCH '$arch' (x86_64 or aarch64)" >&2
+    exit 1
+    ;;
+esac
+
+tools="${TOOLS_DIR:-$out/.tools}"
+mkdir -p "$tools"
+
+# fetch_verified URL SHA256 DEST: download unless DEST already matches, then
+# refuse to continue unless the hash matches.
+fetch_verified() {
+  local url="$1" sha="$2" dest="$3"
+  if [[ ! -f "$dest" ]] || ! echo "$sha  $dest" | sha256sum -c --status -; then
+    rm -f "$dest"
+    curl -fsSL --proto '=https' --tlsv1.2 --retry 3 -o "$dest.part" "$url"
+    if ! echo "$sha  $dest.part" | sha256sum -c --status -; then
+      echo "error: SHA-256 mismatch for $url" >&2
+      echo "  expected $sha" >&2
+      echo "  got      $(sha256sum "$dest.part" | cut -d' ' -f1)" >&2
+      rm -f "$dest.part"
+      exit 1
+    fi
+    mv "$dest.part" "$dest"
+  fi
+}
+
+runtime="$tools/runtime-$arch"
+fetch_verified "$runtime_url" "$runtime_sha256" "$runtime"
+
+# appimagetool: use $APPIMAGETOOL, then PATH, then the pinned download.
 tool="${APPIMAGETOOL:-}"
 if [[ -z "$tool" ]] && command -v appimagetool >/dev/null 2>&1; then
   tool="$(command -v appimagetool)"
 fi
 if [[ -z "$tool" ]]; then
-  tool="$out/appimagetool-$arch.AppImage"
-  if [[ ! -x "$tool" ]]; then
-    curl -fsSL -o "$tool" \
-      "https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-$arch.AppImage"
-    chmod +x "$tool"
-  fi
+  # appimagetool runs on the build host, so it must match the host arch.
+  tool="$tools/appimagetool-$arch.AppImage"
+  fetch_verified "$appimagetool_url" "$appimagetool_sha256" "$tool"
+  chmod +x "$tool"
 fi
 
 # --appimage-extract-and-run avoids a FUSE requirement on CI runners.
 target="$out/Fossroot-$version-$arch.AppImage"
-ARCH="$arch" "$tool" --appimage-extract-and-run --no-appstream "$appdir" "$target"
+ARCH="$arch" "$tool" --appimage-extract-and-run --no-appstream \
+  --runtime-file "$runtime" "$appdir" "$target"
 
-sha256sum "$target" | tee "$target.sha256"
+(cd "$out" && sha256sum "$(basename "$target")") | tee "$target.sha256"
 echo "built: $target"

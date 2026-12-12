@@ -2,19 +2,21 @@
 //!
 //! Trust model:
 //! - Certificate bundles are always fetched live from DISA's official distribution
-//!   point (or supplied by the user as a file). No certificates ship in this crate.
-//! - The bundle's CMS-signed checksum manifest is verified against DoD root CAs
-//!   whose SHA-256 fingerprints are pinned in [`verify`].
-//! - Every certificate in a bundle must chain (with signature verification) to a
-//!   pinned root, or the bundle is rejected.
-
+//!   point (or supplied by the user as a file). No certificates ship in this crate
+//!   except the four public DoD root CAs used as verification anchors.
+//! - The bundle's CMS-signed checksum manifest must verify to a pinned DoD root,
+//!   and the certificate file's SHA-256 must match it.
+//! - Every certificate in a bundle must chain (with signature verification, and
+//!   only through CA certificates) to a root whose SHA-256 fingerprint is pinned
+//!   for that bundle's group in [`verify::pinned_roots`], or the bundle is
+//!   rejected. A new root can therefore never arrive through a bundle alone.
 pub mod bundle;
 pub mod certs;
 pub mod diff;
 pub mod store;
 pub mod verify;
 
-pub use bundle::{Bundle, Group, DOD_BUNDLE_URL};
+pub use bundle::{Bundle, FetchOptions, Group, DOD_BUNDLE_URL};
 pub use certs::CertInfo;
 pub use diff::{CertStatus, DiffEntry, DiffReport};
 pub use store::{

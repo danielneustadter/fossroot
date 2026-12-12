@@ -1,10 +1,10 @@
-# Flatpak scaffold — not yet published to Flathub, and read the caveat below
+# Flatpak scaffold: not yet published to Flathub, and read the caveat below
 # before investing in it.
 #
 # CAVEAT: Flatpak's sandbox cannot write the host's trust store, which is
 # Fossroot's whole job. Inside the sandbox, `install`/`remove` would only see
 # the runtime's private /etc, and running the host's update-ca-certificates
-# would require flatpak-spawn --host — at which point the sandbox is
+# would require flatpak-spawn --host, at which point the sandbox is
 # decorative. A flatpak'd Fossroot is therefore only useful for the read-only
 # paths (status, export). AppImage/deb/rpm are the recommended Linux formats;
 # this manifest exists so the door is open if a sandbox-compatible install
@@ -38,7 +38,7 @@ modules:
   - name: fossroot
     buildsystem: simple
     build-commands:
-      - cargo --offline build --release -p fossroot
+      - cargo --offline build --release --locked -p fossroot --bin fossroot
       - install -Dm755 target/release/fossroot /app/bin/fossroot
       - install -Dm644 packaging/linux/com.fossroot.Fossroot.desktop -t /app/share/applications
       - install -Dm644 packaging/linux/com.fossroot.Fossroot.metainfo.xml -t /app/share/metainfo

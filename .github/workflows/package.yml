@@ -2,9 +2,12 @@ name: Package
 
 # Builds and smoke-tests every distribution artifact on every push, so a
 # tagged release never discovers a packaging break. Also the only place the
-# Linux trust-store backend is exercised for real: the runner has passwordless
-# sudo, so we install the live DISA bundle into its system store and remove
-# it again.
+# trust-store backends are exercised for real against the system stores: the
+# Linux runner has passwordless sudo and the Windows runner is an elevated
+# administrator, so we install a DISA bundle into the machine store and
+# remove it again. Those runs use the vendored, official bundle in
+# crates/fossroot-core/tests/fixtures (deterministic); the live DISA download
+# is checked separately and is allowed to be flaky.
 
 on:
   push:
@@ -19,21 +22,34 @@ on:
       - "Cargo.*"
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 concurrency:
   group: package-${{ github.ref }}
   cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  DOD_ZIP: crates/fossroot-core/tests/fixtures/unclass-certificates_pkcs7_DoD.zip
+  ECA_ZIP: crates/fossroot-core/tests/fixtures/unclass-certificates_pkcs7_ECA.zip
 
 jobs:
   linux-packages:
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1 (no semver tags upstream)
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       # Prebuilt cargo-deb/generate-rpm binaries need a newer glibc than
-      # ubuntu-22.04 ships, so compile them; rust-cache keeps ~/.cargo/bin warm.
+      # ubuntu-22.04 ships, so compile them (pinned); rust-cache keeps
+      # ~/.cargo/bin warm.
       - name: Install packaging tools
-        run: cargo install cargo-deb cargo-generate-rpm --locked
+        run: cargo install --locked cargo-deb@3.8.0 cargo-generate-rpm@0.21.1
 
       - name: Validate desktop entry and AppStream metainfo
         run: |
@@ -43,7 +59,7 @@ jobs:
           appstreamcli validate --no-net packaging/linux/com.fossroot.Fossroot.metainfo.xml
 
       - name: Build release binary
-        run: cargo build --release -p fossroot
+        run: cargo build --release --locked -p fossroot
 
       - name: Generate completions and man pages
         run: |
@@ -65,18 +81,26 @@ jobs:
 
       - name: Smoke-test artifacts
         run: |
-          set -x
+          set -euxo pipefail
           # AppImage runs and reports the right version (extract mode: no FUSE).
           ./dist/Fossroot-*-x86_64.AppImage --appimage-extract-and-run --version
+          ./dist/Fossroot-*-x86_64.AppImage --appimage-extract-and-run verify "$DOD_ZIP"
           # deb installs cleanly with dependencies and lands on PATH + man.
           sudo apt-get install -y ./target/debian/fossroot_*.deb
           fossroot --version
           man -w fossroot
           desktop-file-validate /usr/share/applications/com.fossroot.Fossroot.desktop
+          # Every generated man page ships in both the deb and the rpm.
+          for page in target/gen/man/*.1; do
+            dpkg -L fossroot | grep -q "/usr/share/man/man1/$(basename "$page")" \
+              || { echo "deb lacks $(basename "$page")"; exit 1; }
+            rpm -qlp target/generate-rpm/*.rpm | grep -q "/usr/share/man/man1/$(basename "$page")" \
+              || { echo "rpm lacks $(basename "$page")"; exit 1; }
+          done
           # rpm contents sanity (no rpm install on a Debian runner).
           rpm -qlp target/generate-rpm/*.rpm | grep -E 'usr/bin/fossroot|usr/share/man/man1/fossroot.1'
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: fossroot-linux-packages
           if-no-files-found: error
@@ -86,76 +110,194 @@ jobs:
             target/debian/*.deb
             target/generate-rpm/*.rpm
 
-  # Real end-to-end run of the Linux backend against the live DISA bundle:
-  # install into the system trust store as root, verify coverage, remove,
-  # verify nothing is left behind.
+  # Real end-to-end run of the Linux backend: install into the system trust
+  # store as root, verify coverage, remove, verify nothing is left behind.
   linux-runtime:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo build --release -p fossroot
-      - name: Install into the system trust store (root)
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1 (no semver tags upstream)
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo build --release --locked -p fossroot
+      - name: Refusals happen before anything changes
         run: |
-          set -x
+          set -euxo pipefail
           bin=target/release/fossroot
-          # Not root: must refuse cleanly, before any download.
-          if $bin install --yes 2>err.txt; then echo "expected non-root install to fail"; exit 1; fi
-          grep -q "sudo" err.txt
-          sudo $bin install --yes
+          # Not root: must refuse cleanly.
+          if $bin install --offline "$DOD_ZIP" --yes 2>err.txt; then echo "expected non-root install to fail"; exit 1; fi
+          cat err.txt; grep -q "sudo" err.txt
+          # No --yes and no terminal: must refuse instead of silently aborting.
+          if sudo $bin install --offline "$DOD_ZIP" </dev/null 2>err.txt; then echo "expected prompt refusal"; exit 1; fi
+          cat err.txt; grep -q -- "--yes" err.txt
+          # --prune is only for the DoD group; it must never act on ECA.
+          if sudo $bin install --offline "$ECA_ZIP" --prune --yes 2>err.txt; then echo "expected --prune refusal"; exit 1; fi
+          cat err.txt; grep -q -- "--prune works only" err.txt
+          # Nothing was installed by any of the above.
+          $bin status --offline "$DOD_ZIP" --json > status.json
+          jq -e '.local_machine.installed == 0' status.json
+          if $bin status --offline "$DOD_ZIP" --check >/dev/null; then echo "expected --check exit 1"; exit 1; else test $? -eq 1; fi
+      - name: Install the vendored DoD bundle into the system trust store (root)
+        run: |
+          set -euxo pipefail
+          bin=target/release/fossroot
+          sudo $bin install --offline "$DOD_ZIP" --yes
           ls -l /usr/local/share/ca-certificates/fossroot-*.crt | wc -l
-          # Every live bundle cert is now reported installed.
-          $bin status --json > status.json
-          jq -e '.platform.has_user_store == false' status.json
+          # Every bundle cert is now reported installed.
+          $bin status --offline "$DOD_ZIP" --json > status.json
+          jq -e '.schema_version == 2 and .platform.has_user_store == false' status.json
+          jq -e '.bundle.verify.manifest_signed == true and .bundle.verify.roots_pinned' status.json
           jq -e '.local_machine.missing == 0 and .local_machine.installed > 40' status.json
+          jq -e '.effective.installed == .effective.total' status.json
+          $bin status --offline "$DOD_ZIP" --check
           # update-ca-certificates linked our anchors into the consolidated store.
           ls /etc/ssl/certs/ | grep -c '^fossroot-' | xargs test 40 -lt
           # A DoD root now verifies against the system bundle.
-          $bin export --out exported >/dev/null
+          $bin export --offline "$DOD_ZIP" --out exported >/dev/null
+          ls exported
           openssl verify -CAfile /etc/ssl/certs/ca-certificates.crt exported/DoD_Root_CA_3.cer
       - name: Second install is a no-op
-        run: sudo target/release/fossroot install --yes | grep -q "Nothing to do"
+        run: sudo target/release/fossroot install --offline "$DOD_ZIP" --yes | grep -q "Nothing to do"
       - name: Remove and verify a clean uninstall
         run: |
-          set -x
+          set -euxo pipefail
           bin=target/release/fossroot
-          sudo $bin remove --yes
-          $bin status --json > status.json
+          sudo $bin remove --offline "$DOD_ZIP" --yes
+          $bin status --offline "$DOD_ZIP" --json > status.json
           jq -e '.local_machine.installed == 0' status.json
           test "$(ls /usr/local/share/ca-certificates/ | grep -c '^fossroot-')" = 0
           test "$(ls /etc/ssl/certs/ | grep -c '^fossroot-')" = 0
+      # Same read-only check against the live DISA download. DISA's server is
+      # occasionally slow or down, so this is advisory.
+      - name: Live DISA bundle verifies (advisory)
+        continue-on-error: true
+        run: |
+          set -euxo pipefail
+          target/release/fossroot status --json > live.json
+          jq -e '.bundle.verify.manifest_signed == true and .bundle.group == "dod"' live.json
+
+  # Real end-to-end run of the Windows backend with the console build,
+  # fossroot-cli.exe: LocalMachine Root/CA stores (runner is elevated; no
+  # security prompt for machine stores), then the CurrentUser CA-store
+  # roundtrip test (intermediate store only, so no Root-store prompt).
+  windows-runtime:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1 (no semver tags upstream)
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo build --release --locked -p fossroot --features fossroot/cli-bin
+      - name: Refusals happen before anything changes
+        shell: bash
+        run: |
+          set -euxo pipefail
+          bin=target/release/fossroot-cli.exe
+          $bin --version
+          $bin verify "$DOD_ZIP"
+          # No --yes and no terminal: must refuse instead of silently aborting.
+          if $bin install --machine --offline "$DOD_ZIP" </dev/null 2>err.txt; then echo "expected prompt refusal"; exit 1; fi
+          cat err.txt; grep -q -- "--yes" err.txt
+          # --prune is only for the DoD group; it must never act on ECA.
+          if $bin install --machine --offline "$ECA_ZIP" --prune --yes 2>err.txt; then echo "expected --prune refusal"; exit 1; fi
+          cat err.txt; grep -q -- "--prune works only" err.txt
+          $bin status --offline "$DOD_ZIP" --json > status.json
+          jq -e '.local_machine.installed == 0' status.json
+      - name: Install the vendored DoD bundle into the LocalMachine stores
+        shell: bash
+        run: |
+          set -euxo pipefail
+          bin=target/release/fossroot-cli.exe
+          $bin install --machine --offline "$DOD_ZIP" --yes
+          $bin status --offline "$DOD_ZIP" --json > status.json
+          jq -e '.schema_version == 2 and .platform.has_user_store == true' status.json
+          jq -e '.bundle.verify.manifest_signed == true and .bundle.verify.roots_pinned' status.json
+          jq -e '.local_machine.missing == 0 and .local_machine.installed > 40' status.json
+          jq -e '.effective.installed == .effective.total' status.json
+          $bin status --offline "$DOD_ZIP" --check
+          # Windows itself now sees the DoD roots in the machine Root store.
+          pwsh -NoProfile -Command "if (-not (Get-ChildItem Cert:/LocalMachine/Root | Where-Object Subject -like 'CN=DoD Root CA 3,*')) { exit 1 }"
+          $bin export --offline "$DOD_ZIP" --out exported >/dev/null
+          test -s exported/dod_ca_chain.pem
+          $bin install --machine --offline "$DOD_ZIP" --yes | grep -q "Nothing to do"
+      - name: GUI build exits with real codes when its output is redirected
+        shell: pwsh
+        run: |
+          $p = Start-Process -FilePath target/release/fossroot.exe -Wait -PassThru -NoNewWindow `
+                 -ArgumentList 'status', '--offline', $env:DOD_ZIP, '--check' -RedirectStandardOutput gui.txt
+          Get-Content gui.txt
+          if ($p.ExitCode -ne 0) { throw "fossroot.exe status --check exited $($p.ExitCode)" }
+          exit 0
+      - name: Remove and verify a clean uninstall
+        shell: bash
+        run: |
+          set -euxo pipefail
+          bin=target/release/fossroot-cli.exe
+          $bin remove --machine --offline "$DOD_ZIP" --yes
+          $bin status --offline "$DOD_ZIP" --json > status.json
+          jq -e '.local_machine.installed == 0' status.json
+          pwsh -NoProfile -Command "if (Get-ChildItem Cert:/LocalMachine/Root | Where-Object Subject -like 'CN=DoD Root CA 3,*') { exit 1 }"
+      - name: CurrentUser CA-store roundtrip (store_roundtrip test)
+        env:
+          FOSSROOT_STORE_TEST: "1"
+        run: cargo test --locked -p fossroot-core --test store_roundtrip -- --nocapture
+      - name: Live DISA bundle verifies (advisory)
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -euxo pipefail
+          target/release/fossroot-cli.exe status --json > live.json
+          jq -e '.bundle.verify.manifest_signed == true and .bundle.group == "dod"' live.json
 
   macos-app:
     runs-on: macos-latest
     env:
       MACOSX_DEPLOYMENT_TARGET: "11.0"
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo build --release -p fossroot
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1 (no semver tags upstream)
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo build --release --locked -p fossroot
       - name: Build Fossroot.app, .dmg, .zip
         run: ARCH_LABEL=arm64 bash packaging/macos/build-app.sh
       - name: Smoke test
         run: |
-          set -x
-          dist/Fossroot.app/Contents/MacOS/fossroot --version
+          set -euxo pipefail
+          app=dist/Fossroot.app/Contents/MacOS/fossroot
+          $app --version
           codesign --verify --deep --strict dist/Fossroot.app
           plutil -lint dist/Fossroot.app/Contents/Info.plist
           hdiutil verify dist/Fossroot-*.dmg
-          # Live status against DISA, read-only, from inside the bundle.
-          dist/Fossroot.app/Contents/MacOS/fossroot status --json > status.json
+          # Offline status from inside the bundle, read-only.
+          $app status --offline "$DOD_ZIP" --json > status.json
           jq -e '.bundle.verify.manifest_signed == true and .platform.os == "macOS"' status.json
           # Non-root machine-store write must refuse cleanly before any work.
-          if dist/Fossroot.app/Contents/MacOS/fossroot install --machine --yes 2>err.txt; then exit 1; fi
+          if $app install --machine --offline "$DOD_ZIP" --yes 2>err.txt; then exit 1; fi
           grep -q sudo err.txt
-      - name: Login-keychain roundtrip (intermediate CA only, no trust prompt)
+          # sudo without --machine would target root's keychain: refused.
+          if sudo $app install --offline "$DOD_ZIP" --yes 2>err.txt; then exit 1; fi
+          cat err.txt
+      - name: Live DISA bundle verifies (advisory)
+        continue-on-error: true
         run: |
-          curl -fsSL -o bundle.zip https://dl.dod.cyber.mil/wp-content/uploads/pki-pke/zip/unclass-certificates_pkcs7_DoD.zip
-          FOSSROOT_STORE_TEST=1 FOSSROOT_TEST_BUNDLE=$PWD/bundle.zip \
-            cargo test -p fossroot-core --test store_roundtrip -- --nocapture
-      - uses: actions/upload-artifact@v4
+          set -euxo pipefail
+          dist/Fossroot.app/Contents/MacOS/fossroot status --json > live.json
+          jq -e '.bundle.verify.manifest_signed == true' live.json
+      - name: Login-keychain roundtrip (intermediate CA only, no trust prompt)
+        env:
+          FOSSROOT_STORE_TEST: "1"
+        run: cargo test --locked -p fossroot-core --test store_roundtrip -- --nocapture
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: fossroot-macos-app
           if-no-files-found: error
@@ -167,8 +309,22 @@ jobs:
   nix:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: DeterminateSystems/nix-installer-action@v16
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa # v23
       - run: nix flake check
       - run: nix build .#fossroot --print-build-logs
       - run: ./result/bin/fossroot --version
+      # The GUI's dlopen'd libraries (GL/EGL, xkbcommon, Wayland, X11) must be
+      # on the binary's RUNPATH, or the app dies at launch on NixOS.
+      - name: Runtime libraries are reachable
+        run: |
+          set -euxo pipefail
+          rpath="$(readelf -d result/bin/fossroot | sed -n 's/.*(RUNPATH).*\[\(.*\)\]/\1/p')"
+          echo "$rpath" | tr ':' '\n'
+          for lib in libEGL.so.1 libGL.so.1 libxkbcommon.so.0 libwayland-client.so.0 libX11.so.6 libXcursor.so.1 libXrandr.so.2 libXi.so.6; do
+            found=0
+            for d in ${rpath//:/ }; do [ -e "$d/$lib" ] && found=1; done
+            [ $found = 1 ] || { echo "missing $lib on RUNPATH"; exit 1; }
+          done
