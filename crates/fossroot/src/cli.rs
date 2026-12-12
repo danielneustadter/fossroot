@@ -630,6 +630,19 @@ fn install(
     };
 
     if to_install.is_empty() && stale.is_empty() {
+        let store = platform();
+        if store.needs_commit() {
+            // Every anchor is in place but an earlier rebuild of the system
+            // trust bundle never completed (Linux): finish it now.
+            println!(
+                "\nAll {} bundle certificates are present, but the last trust-store \
+                 rebuild did not complete; rebuilding now.",
+                bundle.group.name()
+            );
+            store.commit()?;
+            println!("Done: trust store rebuilt.");
+            return Ok(());
+        }
         println!(
             "\nNothing to do: the {} is already up to date with {} bundle v{}.",
             location_name(location),
@@ -723,6 +736,13 @@ fn remove(
         .filter(|e| e.status == CertStatus::Installed)
         .collect();
     if installed.is_empty() {
+        let store = platform();
+        if store.needs_commit() {
+            // A previous removal deleted the anchors but its rebuild failed,
+            // so the system bundle may still trust them (Linux): finish it.
+            println!("The last trust-store rebuild did not complete; rebuilding now.");
+            store.commit()?;
+        }
         println!(
             "No {} bundle certificates are present in the {}; nothing to remove.",
             bundle.group.name(),

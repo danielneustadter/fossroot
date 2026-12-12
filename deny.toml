@@ -22,7 +22,6 @@ all-features = true
 unmaintained = "workspace"
 yanked = "deny"
 ignore = [
-    { id = "RUSTSEC-2023-0071", reason = "rsa Marvin attack: a timing side channel on RSA *decryption* with a private key. Fossroot only verifies RSA signatures with public keys from DISA's bundle (verify-only, never decrypts, holds no private key). Fixed in rsa 0.10, a breaking upgrade not yet taken." },
     { id = "RUSTSEC-2026-0387", reason = "crypto-bigint 0.5 (via elliptic-curve 0.13 for p256/p384) has non-constant-time arithmetic. Fossroot only verifies ECDSA signatures: every operand is public (certificate keys and signatures), so there is no secret to leak. The fix is in crypto-bigint 0.7, which the RustCrypto 0.13 curve crates cannot use." },
     { id = "RUSTSEC-2026-0194", reason = "quick-xml 0.30 quadratic duplicate-attribute check, pulled in by zbus_xml for AccessKit's Linux AT-SPI accessibility bridge (egui 0.29). It parses D-Bus introspection XML from the local session bus only, never network or bundle data. Clears when eframe is upgraded." },
     { id = "RUSTSEC-2026-0195", reason = "quick-xml 0.30 NsReader namespace allocation; same zbus_xml/AT-SPI path as RUSTSEC-2026-0194, local session-bus XML only. Clears when eframe is upgraded." },

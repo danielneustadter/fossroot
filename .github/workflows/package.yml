@@ -161,11 +161,52 @@ jobs:
           openssl verify -CAfile /etc/ssl/certs/ca-certificates.crt exported/DoD_Root_CA_3.cer
       - name: Second install is a no-op
         run: sudo target/release/fossroot install --offline "$DOD_ZIP" --yes | grep -q "Nothing to do"
-      - name: Remove and verify a clean uninstall
+      # A failed update-ca-certificates must not leave anchors that every later
+      # run reports as installed but that the system bundle never picked up.
+      # sudo's secure_path puts /usr/local/sbin first, so this shadows the tool.
+      - name: A failed trust-store rebuild is retried by the next run
         run: |
           set -euxo pipefail
           bin=target/release/fossroot
           sudo $bin remove --offline "$DOD_ZIP" --yes
+          printf '#!/bin/sh\necho simulated rebuild failure >&2\nexit 1\n' \
+            | sudo tee /usr/local/sbin/update-ca-certificates >/dev/null
+          sudo chmod 755 /usr/local/sbin/update-ca-certificates
+          if sudo $bin install --offline "$DOD_ZIP" --yes 2>err.txt; then echo "expected rebuild failure"; exit 1; fi
+          cat err.txt; grep -q "simulated rebuild failure" err.txt
+          test -e /var/lib/fossroot/rebuild-pending
+          # Anchors are in place, so status counts them, but trust is not live yet.
+          if openssl verify -CAfile /etc/ssl/certs/ca-certificates.crt exported/DoD_Root_CA_3.cer; then
+            echo "DoD root trusted before any rebuild succeeded"; exit 1
+          fi
+          sudo rm /usr/local/sbin/update-ca-certificates
+          # Nothing is missing, yet the next install finishes the rebuild.
+          sudo $bin install --offline "$DOD_ZIP" --yes > out.txt
+          cat out.txt; grep -q "rebuilding now" out.txt
+          test ! -e /var/lib/fossroot/rebuild-pending
+          openssl verify -CAfile /etc/ssl/certs/ca-certificates.crt exported/DoD_Root_CA_3.cer
+          sudo $bin install --offline "$DOD_ZIP" --yes > out.txt
+          grep -q "Nothing to do" out.txt
+          # State from a release without the marker: anchors newer than the bundle.
+          sudo touch -d '1 hour ago' /etc/ssl/certs/ca-certificates.crt
+          sudo $bin install --offline "$DOD_ZIP" --yes > out.txt
+          cat out.txt; grep -q "rebuilding now" out.txt
+          sudo $bin install --offline "$DOD_ZIP" --yes > out.txt
+          grep -q "Nothing to do" out.txt
+      - name: Remove and verify a clean uninstall
+        run: |
+          set -euxo pipefail
+          bin=target/release/fossroot
+          # First with a failing rebuild: the anchors are gone but the system
+          # bundle still trusts them, so the next run must rebuild (--fresh).
+          printf '#!/bin/sh\nexit 1\n' | sudo tee /usr/local/sbin/update-ca-certificates >/dev/null
+          sudo chmod 755 /usr/local/sbin/update-ca-certificates
+          if sudo $bin remove --offline "$DOD_ZIP" --yes; then echo "expected rebuild failure"; exit 1; fi
+          grep -q fresh /var/lib/fossroot/rebuild-pending
+          sudo rm /usr/local/sbin/update-ca-certificates
+          sudo $bin remove --offline "$DOD_ZIP" --yes > out.txt
+          cat out.txt; grep -q "rebuilding now" out.txt
+          test ! -e /var/lib/fossroot/rebuild-pending
           $bin status --offline "$DOD_ZIP" --json > status.json
           jq -e '.local_machine.installed == 0' status.json
           test "$(ls /usr/local/share/ca-certificates/ | grep -c '^fossroot-')" = 0
@@ -293,6 +334,30 @@ jobs:
           set -euxo pipefail
           dist/Fossroot.app/Contents/MacOS/fossroot status --json > live.json
           jq -e '.bundle.verify.manifest_signed == true' live.json
+      # System keychain + admin trust settings, as root (no prompt on the
+      # runner). A root whose trust settings are missing (an earlier trust
+      # step failed) must read as missing, and the next install must repair it.
+      # `remove --machine` is not exercised: headless, as root, it blocks
+      # indefinitely (likely an authorization prompt), so it needs its own fix.
+      - name: System keychain install and trust-settings repair (root)
+        timeout-minutes: 10
+        run: |
+          set -euxo pipefail
+          bin=target/release/fossroot
+          sudo $bin install --machine --offline "$DOD_ZIP" --yes
+          $bin status --offline "$DOD_ZIP" --json > status.json
+          jq -e '.local_machine.missing == 0 and .local_machine.installed > 40' status.json
+          $bin export --offline "$DOD_ZIP" --out exported >/dev/null
+          sudo security remove-trusted-cert -d exported/DoD_Root_CA_3.cer
+          security find-certificate -c "DoD Root CA 3" /Library/Keychains/System.keychain >/dev/null
+          $bin status --offline "$DOD_ZIP" --json > status.json
+          jq -e '.local_machine.missing == 1' status.json
+          sudo $bin install --machine --offline "$DOD_ZIP" --yes > out.txt
+          cat out.txt; grep -q "1 installed" out.txt
+          $bin status --offline "$DOD_ZIP" --json > status.json
+          jq -e '.local_machine.missing == 0' status.json
+          sudo $bin install --machine --offline "$DOD_ZIP" --yes > out.txt
+          grep -q "Nothing to do" out.txt
       - name: Login-keychain roundtrip (intermediate CA only, no trust prompt)
         env:
           FOSSROOT_STORE_TEST: "1"

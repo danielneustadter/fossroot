@@ -133,9 +133,17 @@ pub trait TrustStore {
     /// Finish a batch of `add`/`remove_by_sha1` calls. Windows and macOS
     /// stores apply each change immediately, so this is a no-op there; Linux
     /// rebuilds the consolidated system bundle here, once, instead of after
-    /// every certificate. Callers must invoke it after their last write.
+    /// every certificate. Callers must invoke it after their last write. It
+    /// also finishes work an earlier run left undone (a Linux rebuild that
+    /// failed), so it is safe and useful to call with nothing to add.
     fn commit(&self) -> Result<()> {
         Ok(())
+    }
+    /// True when [`commit`](Self::commit) has work to do: changes in this
+    /// batch, or a rebuild an earlier run never completed. Lets callers that
+    /// found nothing to add or remove still repair such a store.
+    fn needs_commit(&self) -> bool {
+        false
     }
 }
 

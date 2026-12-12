@@ -14,13 +14,28 @@
 //!
 //! Both [`Location`] values map to the same system anchors (writes require root);
 //! the location is accepted for API symmetry but does not change the target.
+//!
+//! "Installed" means the anchor file exists, but trust only takes effect once
+//! the rebuild has run. If that rebuild fails (or the process is killed first),
+//! the next run would otherwise see every anchor present and never rebuild.
+//! Two checks make the rebuild retry: a marker file
+//! ([`REBUILD_MARKER`]) written before anchors change and deleted only after a
+//! successful rebuild, and, for anchors left by a version without the marker,
+//! a fossroot anchor newer than the consolidated bundle the rebuild produces.
+//! [`TrustStore::needs_commit`] reports either, and `commit` then rebuilds.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::SystemTime;
 
 use crate::certs::{hex, to_pem, CertInfo};
 use crate::store::{InstalledCert, StoreKind, SystemStore, TrustStore};
 use crate::{Error, Result};
+
+/// Present while anchors have changed without a successful rebuild. Contains
+/// `fresh` when an anchor was removed (the retry then needs a full rebuild).
+/// Kept outside the anchor directory: p11-kit distros parse every file there.
+const REBUILD_MARKER: &str = "/var/lib/fossroot/rebuild-pending";
 
 /// Tracks whether anchors changed since the last `update-ca-*` run, so a
 /// batch of adds/removes costs one rebuild. If a caller forgets `commit`, the
@@ -52,6 +67,9 @@ struct Layout {
     /// are non-zero, which a deleted local anchor never triggers — `--fresh`
     /// clears and rebuilds everything. `update-ca-trust extract` always does.
     fresh_args: &'static [&'static str],
+    /// The consolidated PEM bundle the update command regenerates on every
+    /// run. An anchor newer than this file has not been rebuilt in yet.
+    bundle: &'static str,
 }
 
 fn detect_layout() -> Result<Layout> {
@@ -63,6 +81,7 @@ fn detect_layout() -> Result<Layout> {
             update_cmd: "update-ca-trust",
             update_args: &["extract"],
             fresh_args: &["extract"],
+            bundle: "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
         });
     }
     // openSUSE / SLE: p11-kit anchors, rebuilt by SUSE's update-ca-certificates.
@@ -73,6 +92,7 @@ fn detect_layout() -> Result<Layout> {
             update_cmd: "update-ca-certificates",
             update_args: &[],
             fresh_args: &["--fresh"],
+            bundle: "/var/lib/ca-certificates/ca-bundle.pem",
         });
     }
     // Arch / Manjaro: p11-kit trust-source anchors, rebuilt by update-ca-trust.
@@ -83,6 +103,7 @@ fn detect_layout() -> Result<Layout> {
             update_cmd: "update-ca-trust",
             update_args: &["extract"],
             fresh_args: &["extract"],
+            bundle: "/etc/ca-certificates/extracted/tls-ca-bundle.pem",
         });
     }
     // Debian / Ubuntu family. Checked last: /etc/ssl/certs exists on nearly
@@ -98,6 +119,7 @@ fn detect_layout() -> Result<Layout> {
             update_cmd: "update-ca-certificates",
             update_args: &[],
             fresh_args: &["--fresh"],
+            bundle: "/etc/ssl/certs/ca-certificates.crt",
         });
     }
     Err(Error::Store(
@@ -116,6 +138,46 @@ fn anchor_filename(sha1: &[u8; 20]) -> String {
 
 fn is_fossroot_anchor(name: &str) -> bool {
     name.starts_with("fossroot-") && name.ends_with(".crt")
+}
+
+/// Record that anchors are about to change, before changing them, so a
+/// failed or interrupted rebuild is retried by the next run. Best effort: the
+/// anchor-vs-bundle mtime check in [`rebuild_pending`] still catches adds.
+fn mark_rebuild_pending(fresh: bool) {
+    let marker = Path::new(REBUILD_MARKER);
+    if !fresh && marker.exists() {
+        return; // never downgrade a pending `fresh` rebuild
+    }
+    if let Some(dir) = marker.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(marker, if fresh { "fresh\n" } else { "update\n" });
+}
+
+/// Whether an earlier run left anchors that were never rebuilt into the
+/// system bundle: `Some(fresh)` if so, `None` if the bundle is current.
+fn rebuild_pending(layout: &Layout) -> Option<bool> {
+    if let Ok(contents) = std::fs::read_to_string(REBUILD_MARKER) {
+        return Some(contents.trim() == "fresh");
+    }
+    // No marker (e.g. anchors written by Fossroot 0.4.0 or earlier): compare
+    // our newest anchor with the consolidated bundle. A missing bundle is left
+    // alone rather than triggering a rebuild on every run.
+    let bundle_mtime = std::fs::metadata(layout.bundle)
+        .and_then(|m| m.modified())
+        .ok()?;
+    newest_anchor_mtime(&layout.anchor_dir)
+        .filter(|newest| *newest > bundle_mtime)
+        .map(|_| false)
+}
+
+fn newest_anchor_mtime(anchor_dir: &Path) -> Option<SystemTime> {
+    std::fs::read_dir(anchor_dir)
+        .ok()?
+        .flatten()
+        .filter(|e| is_fossroot_anchor(&e.file_name().to_string_lossy()))
+        .filter_map(|e| e.metadata().and_then(|m| m.modified()).ok())
+        .max()
 }
 
 fn run_update(layout: &Layout, fresh: bool) -> Result<()> {
@@ -180,6 +242,7 @@ impl TrustStore for LinuxStore {
         std::fs::create_dir_all(&layout.anchor_dir)
             .map_err(|e| Error::Store(format!("creating {}: {e}", layout.anchor_dir.display())))?;
         let path = layout.anchor_dir.join(anchor_filename(&info.sha1));
+        mark_rebuild_pending(false);
         std::fs::write(&path, to_pem(der))
             .map_err(|e| Error::Store(format!("writing {}: {e}", path.display())))?;
         self.dirty.set(true);
@@ -192,6 +255,7 @@ impl TrustStore for LinuxStore {
         if !path.exists() {
             return Ok(false);
         }
+        mark_rebuild_pending(true);
         std::fs::remove_file(&path)
             .map_err(|e| Error::Store(format!("removing {}: {e}", path.display())))?;
         self.dirty.set(true);
@@ -199,11 +263,23 @@ impl TrustStore for LinuxStore {
         Ok(true)
     }
 
+    fn needs_commit(&self) -> bool {
+        self.dirty.get() || detect_layout().is_ok_and(|l| rebuild_pending(&l).is_some())
+    }
+
     fn commit(&self) -> Result<()> {
-        if !self.dirty.get() {
+        let layout = detect_layout()?;
+        let pending = rebuild_pending(&layout);
+        if !self.dirty.get() && pending.is_none() {
             return Ok(());
         }
-        run_update(&detect_layout()?, self.removed.get())?;
+        let fresh = self.removed.get() || pending == Some(true);
+        run_update(&layout, fresh)?;
+        match std::fs::remove_file(REBUILD_MARKER) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(Error::Store(format!("removing {REBUILD_MARKER}: {e}"))),
+        }
         self.dirty.set(false);
         self.removed.set(false);
         Ok(())
