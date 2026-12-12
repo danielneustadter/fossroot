@@ -18,12 +18,25 @@ EGIT_REPO_URI="https://github.com/danielneustadter/fossroot.git"
 
 LICENSE="|| ( MIT Apache-2.0 )"
 # Crate licenses (live ebuild: refreshed when the CRATES list lands).
-LICENSE+=" Apache-2.0 BSD ISC MIT Unicode-DFS-2016"
+LICENSE+=" Apache-2.0 Apache-2.0-with-LLVM-exceptions BSD BSD-2 Boost-1.0 CC0-1.0
+CDLA-Permissive-2.0 ISC MIT OFL-1.1 UbuntuFontLicense-1.0 Unicode-3.0 ZLIB"
 SLOT="0"
 KEYWORDS=""
 
-RDEPEND="app-misc/ca-certificates"
-BDEPEND=">=virtual/rust-1.75"
+# The GUI links no display libraries directly: eframe/winit/glutin dlopen()
+# them at runtime, so they are listed here by hand.
+RDEPEND="
+	app-misc/ca-certificates
+	media-libs/libglvnd
+	x11-libs/libxkbcommon
+	dev-libs/wayland
+	x11-libs/libX11
+	x11-libs/libXcursor
+	x11-libs/libXi
+	x11-libs/libXrandr
+"
+# Matches rust-version in the workspace Cargo.toml.
+BDEPEND=">=virtual/rust-1.89"
 
 # GUI binary links no X11 directly (winit dlopens at runtime).
 QA_FLAGS_IGNORED="usr/bin/fossroot"
@@ -34,7 +47,7 @@ src_unpack() {
 }
 
 src_compile() {
-	cargo_src_compile -p fossroot
+	cargo_src_compile -p fossroot --bin fossroot
 
 	local bin="$(cargo_target_dir)/fossroot"
 	"${bin}" completions bash >fossroot.bash || die
@@ -52,7 +65,7 @@ src_install() {
 
 	newicon -s scalable assets/icon/fossroot.svg com.fossroot.Fossroot.svg
 	local s
-	for s in 16 24 32 48 64 128 256; do
+	for s in 16 24 32 48 64 128 256 512; do
 		newicon -s "${s}" "assets/icon/fossroot-${s}.png" com.fossroot.Fossroot.png
 	done
 

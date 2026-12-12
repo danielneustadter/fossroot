@@ -1,20 +1,27 @@
 # Maintainer: Daniel Neustadter <daniel.neustadter@vazkeft.net>
 #
-# fossroot-git — builds from the main branch. A fixed-version `fossroot`
+# fossroot-git: builds from the main branch. A fixed-version `fossroot`
 # PKGBUILD will follow with the first tagged release that contains the
 # packaging/ tree; until then the VCS package is the honest option.
 # Not yet published to the AUR.
 
 pkgname=fossroot-git
-pkgver=0.3.0.r0.g0000000
+pkgver=0.4.0.r0.g0000000
 pkgrel=1
 pkgdesc="Open-source manager for DoD PKI CA certificate trust stores (DISA InstallRoot replacement)"
 arch=('x86_64' 'aarch64')
 url="https://github.com/danielneustadter/fossroot"
 license=('MIT OR Apache-2.0')
-depends=('gcc-libs' 'glibc' 'ca-certificates')
-optdepends=('libx11: GUI under X11 sessions'
-            'wayland: GUI under Wayland sessions')
+# The GUI (eframe/winit/glutin) dlopen()s its display libraries at runtime,
+# so namcap cannot see them: OpenGL/EGL via libglvnd and xkbcommon are needed
+# for any session, then Wayland or the X11 set depending on the desktop.
+depends=('gcc-libs' 'glibc' 'ca-certificates' 'libglvnd' 'libxkbcommon')
+optdepends=('wayland: GUI under Wayland sessions'
+            'libx11: GUI under X11 sessions'
+            'libxcursor: GUI under X11 sessions'
+            'libxrandr: GUI under X11 sessions'
+            'libxi: GUI under X11 sessions'
+            'libxkbcommon-x11: GUI under X11 sessions')
 makedepends=('cargo' 'git')
 provides=('fossroot')
 conflicts=('fossroot')
@@ -39,7 +46,8 @@ build() {
   cd "$pkgname"
   export RUSTUP_TOOLCHAIN=stable
   export CARGO_TARGET_DIR=target
-  cargo build --frozen --release -p fossroot
+  # Only the fossroot binary (fossroot-cli is a Windows-only build).
+  cargo build --frozen --release -p fossroot --bin fossroot
   # Self-generated packager assets.
   target/release/fossroot completions bash >target/fossroot.bash
   target/release/fossroot completions zsh >target/_fossroot

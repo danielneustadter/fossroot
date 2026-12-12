@@ -4,7 +4,7 @@
   #
   # Uses cargoLock.lockFile, so no vendored-hash bookkeeping is needed on
   # version bumps. Tests run in CI, not in the sandboxed Nix build.
-  description = "Fossroot — open-source manager for DoD PKI CA certificate trust stores";
+  description = "Fossroot: open-source manager for DoD PKI CA certificate trust stores";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
 
@@ -18,15 +18,37 @@
         let
           pkgs = nixpkgs.legacyPackages.${system};
           inherit (pkgs) lib stdenv;
+          # eframe/winit/glutin dlopen() these at runtime instead of linking
+          # them, so the Nix build cannot see them as dependencies. Without
+          # them on the RUNPATH the GUI fails to start on NixOS. (The `or`
+          # fallbacks cover nixpkgs before/after the xorg.* attribute move.)
+          guiRuntimeLibs = [
+            pkgs.libGL # libglvnd: libEGL.so.1, libGL.so.1
+            pkgs.libxkbcommon
+            pkgs.wayland
+            (pkgs.libx11 or pkgs.xorg.libX11)
+            (pkgs.libxcursor or pkgs.xorg.libXcursor)
+            (pkgs.libxrandr or pkgs.xorg.libXrandr)
+            (pkgs.libxi or pkgs.xorg.libXi)
+          ];
         in
         rec {
           fossroot = pkgs.rustPlatform.buildRustPackage {
             pname = "fossroot";
-            version = "0.3.0";
+            version = "0.4.0";
             src = self;
             cargoLock.lockFile = ./Cargo.lock;
-            cargoBuildFlags = [ "-p" "fossroot" ];
+            # Only the main binary: fossroot-cli is a Windows-only
+            # console-subsystem build behind the cli-bin feature.
+            cargoBuildFlags = [ "-p" "fossroot" "--bin" "fossroot" ];
             doCheck = false;
+
+            # Runs after fixupPhase's RUNPATH shrinking, so the added
+            # entries stay. The GUI is a single static Rust binary, so its
+            # own RUNPATH is what dlopen() searches.
+            postFixup = lib.optionalString stdenv.hostPlatform.isLinux ''
+              patchelf --add-rpath ${lib.makeLibraryPath guiRuntimeLibs} $out/bin/fossroot
+            '';
 
             nativeBuildInputs = [ pkgs.installShellFiles ];
 

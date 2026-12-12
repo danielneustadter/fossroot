@@ -65,9 +65,34 @@ fn detect_layout() -> Result<Layout> {
             fresh_args: &["extract"],
         });
     }
-    // Debian / Ubuntu family.
+    // openSUSE / SLE: p11-kit anchors, rebuilt by SUSE's update-ca-certificates.
+    let suse = Path::new("/etc/pki/trust/anchors");
+    if suse.is_dir() {
+        return Ok(Layout {
+            anchor_dir: suse.to_path_buf(),
+            update_cmd: "update-ca-certificates",
+            update_args: &[],
+            fresh_args: &["--fresh"],
+        });
+    }
+    // Arch / Manjaro: p11-kit trust-source anchors, rebuilt by update-ca-trust.
+    let arch = Path::new("/etc/ca-certificates/trust-source/anchors");
+    if arch.is_dir() {
+        return Ok(Layout {
+            anchor_dir: arch.to_path_buf(),
+            update_cmd: "update-ca-trust",
+            update_args: &["extract"],
+            fresh_args: &["extract"],
+        });
+    }
+    // Debian / Ubuntu family. Checked last: /etc/ssl/certs exists on nearly
+    // every distro, so it only means "Debian" once the others are ruled out,
+    // and only if Debian's tool is actually installed.
     let debian = Path::new("/usr/local/share/ca-certificates");
-    if debian.is_dir() || Path::new("/etc/ssl/certs").is_dir() {
+    if debian.is_dir()
+        || (Path::new("/etc/ssl/certs").is_dir()
+            && Path::new("/usr/sbin/update-ca-certificates").exists())
+    {
         return Ok(Layout {
             anchor_dir: debian.to_path_buf(),
             update_cmd: "update-ca-certificates",
@@ -76,8 +101,10 @@ fn detect_layout() -> Result<Layout> {
         });
     }
     Err(Error::Store(
-        "unsupported Linux trust layout: neither /etc/pki/ca-trust/source/anchors \
-         nor /usr/local/share/ca-certificates was found"
+        "unsupported Linux trust layout: none of /etc/pki/ca-trust/source/anchors, \
+         /etc/pki/trust/anchors, /etc/ca-certificates/trust-source/anchors, or \
+         /usr/local/share/ca-certificates was found. Use `fossroot export` and your \
+         distro's own trust tool instead."
             .into(),
     ))
 }
@@ -150,6 +177,8 @@ impl TrustStore for LinuxStore {
     fn add(&self, _store: SystemStore, der: &[u8]) -> Result<()> {
         let layout = detect_layout()?;
         let info = CertInfo::from_der(der)?;
+        std::fs::create_dir_all(&layout.anchor_dir)
+            .map_err(|e| Error::Store(format!("creating {}: {e}", layout.anchor_dir.display())))?;
         let path = layout.anchor_dir.join(anchor_filename(&info.sha1));
         std::fs::write(&path, to_pem(der))
             .map_err(|e| Error::Store(format!("writing {}: {e}", path.display())))?;
