@@ -337,8 +337,6 @@ jobs:
       # System keychain + admin trust settings, as root (no prompt on the
       # runner). A root whose trust settings are missing (an earlier trust
       # step failed) must read as missing, and the next install must repair it.
-      # `remove --machine` is not exercised: headless, as root, it blocks
-      # indefinitely (likely an authorization prompt), so it needs its own fix.
       - name: System keychain install and trust-settings repair (root)
         timeout-minutes: 10
         run: |
@@ -358,6 +356,47 @@ jobs:
           jq -e '.local_machine.missing == 0' status.json
           sudo $bin install --machine --offline "$DOD_ZIP" --yes > out.txt
           grep -q "Nothing to do" out.txt
+      - name: System keychain removal (root)
+        timeout-minutes: 10
+        run: |
+          set -euxo pipefail
+          bin=target/release/fossroot
+          # Headless, as root: removing admin trust settings must not wait on
+          # a SecurityAgent prompt nobody can answer (this used to block).
+          # Watchdog: if it hangs again, sample the stuck processes and fail.
+          sudo $bin remove --machine --offline "$DOD_ZIP" --yes </dev/null > out.txt 2>&1 &
+          pid=$!
+          for _ in $(seq 1 300); do kill -0 "$pid" 2>/dev/null || break; sleep 1; done
+          if kill -0 "$pid" 2>/dev/null; then
+            echo "::error::remove --machine still running after 300s"
+            cat out.txt
+            ps axo pid,ppid,user,command | grep -E 'fossroot|security|SecurityAgent' | grep -v grep || true
+            for p in $(pgrep -x fossroot) $(pgrep -x security); do
+              sudo sample "$p" 2 -file "sample-$p.txt" >/dev/null 2>&1 || true
+              sudo grep -E '^ +[0-9]+ ' "sample-$p.txt" | grep -v '???' | head -n 40 || true
+            done
+            sudo pkill -x fossroot || true
+            exit 1
+          fi
+          wait "$pid"
+          cat out.txt
+          $bin status --offline "$DOD_ZIP" --json > status.json
+          jq -e '.local_machine.installed == 0' status.json
+          if security find-certificate -c "DoD Root CA 3" /Library/Keychains/System.keychain; then exit 1; fi
+          # No admin trust grant is left for any DoD root. The runner has no
+          # other admin entries, so the last root's entry is kept but
+          # neutralized (emptying the domain would need a person to approve).
+          sudo security dump-trust-settings -d > trust.txt 2>&1 || true
+          cat trust.txt
+          certs=$(grep -c '^Cert [0-9]' trust.txt || true)
+          neutral=$(grep -c 'kSecTrustSettingsResultUnspecified' trust.txt || true)
+          test "$certs" -le 1
+          test "$certs" = "$neutral"
+          # Reinstall and remove again: a clean roundtrip, not a one-off.
+          sudo $bin install --machine --offline "$DOD_ZIP" --yes >/dev/null
+          sudo $bin remove --machine --offline "$DOD_ZIP" --yes </dev/null
+          $bin status --offline "$DOD_ZIP" --json > status.json
+          jq -e '.local_machine.installed == 0' status.json
       - name: Login-keychain roundtrip (intermediate CA only, no trust prompt)
         env:
           FOSSROOT_STORE_TEST: "1"
