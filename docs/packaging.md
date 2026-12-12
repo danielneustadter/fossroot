@@ -101,7 +101,7 @@ sudo apt install ./fossroot_<version>-1_<arch>.deb
 ```
 
 `<arch>` uses Debian names: `amd64` or `arm64` (for example
-`fossroot_0.4.0-1_amd64.deb`; the `-1` is the package revision cargo-deb
+`fossroot_0.4.1-1_amd64.deb`; the `-1` is the package revision cargo-deb
 adds). From `cargo deb`; config lives in `crates/fossroot/Cargo.toml`
 (`[package.metadata.deb]`). Installs the binary, desktop entry, icons,
 AppStream metainfo, bash/zsh/fish completions, and man pages
@@ -114,7 +114,7 @@ sudo dnf install ./fossroot-<version>-1.<arch>.rpm
 ```
 
 `<arch>` is `x86_64` or `aarch64` (for example
-`fossroot-0.4.0-1.x86_64.rpm`). From `cargo generate-rpm`; config in the same Cargo.toml. Same contents as
+`fossroot-0.4.1-1.x86_64.rpm`). From `cargo generate-rpm`; config in the same Cargo.toml. Same contents as
 the deb. Depends on `ca-certificates` for `update-ca-trust`.
 
 ### Arch Linux (AUR)
