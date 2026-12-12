@@ -52,6 +52,52 @@ extern "C" {
     ) -> OSStatus;
 }
 
+/// Remove a root's *admin*-domain trust settings via `/usr/bin/security`.
+///
+/// `SecTrustSettingsRemoveTrustSettings` on the admin domain makes securityd
+/// ask the console user to authorize the change through SecurityAgent, even
+/// when the caller is root. With nobody at the screen (ssh, MDM, CI) that
+/// prompt never resolves and `sudo fossroot remove --machine` blocked forever
+/// (sampled in CI: stuck in `SecTrustSettingsXPCWrite`). Apple's own
+/// `security remove-trusted-cert -d`, run as root, makes the same change
+/// without a prompt, so the admin domain is delegated to it.
+fn remove_admin_trust_settings(der: &[u8], sha1: &[u8; 20]) -> Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let path = std::env::temp_dir().join(format!(
+        "fossroot-{}-{}.cer",
+        crate::certs::hex(sha1),
+        std::process::id()
+    ));
+    // create_new: never follow or reuse a file someone else placed there.
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)
+        .map_err(|e| Error::Store(format!("creating {}: {e}", path.display())))?;
+    let written = file.write_all(der);
+    drop(file);
+    let output = written.and_then(|()| {
+        std::process::Command::new("/usr/bin/security")
+            .args(["remove-trusted-cert", "-d"])
+            .arg(&path)
+            .stdin(std::process::Stdio::null())
+            .output()
+    });
+    let _ = std::fs::remove_file(&path);
+    let output =
+        output.map_err(|e| Error::Store(format!("running security remove-trusted-cert: {e}")))?;
+    if !output.status.success() {
+        return Err(Error::Store(format!(
+            "security remove-trusted-cert -d failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    Ok(())
+}
+
 fn keychain_for(location: Location) -> Result<SecKeychain> {
     match location {
         Location::CurrentUser => {
@@ -173,18 +219,32 @@ impl TrustStore for MacStore {
                 continue;
             }
             // Strip explicit trust settings first so removal leaves no residue
-            // in the trust-settings domain. Intermediates have none, so
-            // errSecItemNotFound is expected and fine.
-            let status = unsafe {
-                SecTrustSettingsRemoveTrustSettings(
-                    cert.as_concrete_TypeRef(),
-                    SecTrustSettingsDomain::from(domain_for(store.location)),
-                )
-            };
-            if status != 0 && status != errSecItemNotFound {
-                return Err(Error::Store(format!(
-                    "remove trust settings: OSStatus {status}"
-                )));
+            // in the trust-settings domain. Admin-domain settings are matched
+            // by certificate hash, so leftovers would keep trusting the root
+            // whenever a server presents it, even after it leaves the keychain.
+            match store.location {
+                Location::LocalMachine => {
+                    // Intermediates carry no settings: only call out for roots
+                    // that actually have admin trust settings.
+                    if trusted_sha1s(Domain::Admin)?.contains(sha1) {
+                        remove_admin_trust_settings(&der, sha1)?;
+                    }
+                }
+                Location::CurrentUser => {
+                    // Intermediates have none, so errSecItemNotFound is
+                    // expected and fine.
+                    let status = unsafe {
+                        SecTrustSettingsRemoveTrustSettings(
+                            cert.as_concrete_TypeRef(),
+                            SecTrustSettingsDomain::from(Domain::User),
+                        )
+                    };
+                    if status != 0 && status != errSecItemNotFound {
+                        return Err(Error::Store(format!(
+                            "remove trust settings: OSStatus {status}"
+                        )));
+                    }
+                }
             }
             cert.delete()
                 .map_err(|e| Error::Store(format!("delete cert: {e}")))?;

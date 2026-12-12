@@ -337,8 +337,6 @@ jobs:
       # System keychain + admin trust settings, as root (no prompt on the
       # runner). A root whose trust settings are missing (an earlier trust
       # step failed) must read as missing, and the next install must repair it.
-      # `remove --machine` is not exercised: headless, as root, it blocks
-      # indefinitely (likely an authorization prompt), so it needs its own fix.
       - name: System keychain install and trust-settings repair (root)
         timeout-minutes: 10
         run: |
@@ -363,27 +361,21 @@ jobs:
         run: |
           set -euxo pipefail
           bin=target/release/fossroot
-          sudo $bin remove --machine --offline "$DOD_ZIP" --yes > out.txt 2>&1 &
-          pid=$!
-          for _ in $(seq 1 90); do kill -0 "$pid" 2>/dev/null || break; sleep 1; done
-          if kill -0 "$pid" 2>/dev/null; then
-            echo "::error::remove --machine still running after 90s"
-            cat out.txt
-            ps axo pid,ppid,user,comm | grep -i -E 'fossroot|SecurityAgent|authorizationhost|authd' || true
-            child=$(pgrep -x fossroot | tail -n1)
-            sudo sample "$child" 3 -file sample.txt || true
-            sudo cat sample.txt | head -n 200 || true
-            sudo log show --last 3m --style compact \
-              --predicate 'process == "authd" OR process == "securityd" OR process == "trustd" OR process == "fossroot"' \
-              | tail -n 80 || true
-            sudo kill "$child" || true
-            exit 1
-          fi
-          wait "$pid"
-          cat out.txt
+          # Headless, as root: removing admin trust settings must not wait on
+          # a SecurityAgent prompt nobody can answer (this used to block).
+          sudo $bin remove --machine --offline "$DOD_ZIP" --yes </dev/null
           $bin status --offline "$DOD_ZIP" --json > status.json
           jq -e '.local_machine.installed == 0' status.json
           if security find-certificate -c "DoD Root CA 3" /Library/Keychains/System.keychain; then exit 1; fi
+          # No admin trust-settings residue for any DoD root.
+          sudo security dump-trust-settings -d > trust.txt 2>&1 || true
+          cat trust.txt
+          if grep -q "DoD Root CA" trust.txt; then echo "admin trust settings left behind"; exit 1; fi
+          # Reinstall and remove again: a clean roundtrip, not a one-off.
+          sudo $bin install --machine --offline "$DOD_ZIP" --yes >/dev/null
+          sudo $bin remove --machine --offline "$DOD_ZIP" --yes </dev/null
+          $bin status --offline "$DOD_ZIP" --json > status.json
+          jq -e '.local_machine.installed == 0' status.json
       - name: Login-keychain roundtrip (intermediate CA only, no trust prompt)
         env:
           FOSSROOT_STORE_TEST: "1"
