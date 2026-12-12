@@ -17,7 +17,7 @@ pub const DOD_BUNDLE_URL: &str = Group::Dod.url_const();
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Group {
-    /// DoD PKI — the certificates home users need for CAC-enabled DoW sites.
+    /// DoD PKI: the certificates home users need for CAC-enabled DoD sites.
     Dod,
     /// External Certification Authorities (DoD-approved commercial issuers).
     Eca,
@@ -31,7 +31,7 @@ impl Group {
     pub const ALL: [Group; 4] = [Group::Dod, Group::Eca, Group::Jitc, Group::Wcf];
 
     /// The archive basename DISA uses for this group's stable download.
-    const fn slug(self) -> &'static str {
+    pub const fn slug(self) -> &'static str {
         match self {
             Group::Dod => "DoD",
             Group::Eca => "ECA",
@@ -72,6 +72,27 @@ impl Group {
         matches!(self, Group::Jitc)
     }
 
+    /// A caution to show before installing this group, if any.
+    ///
+    /// JITC is a test PKI. WCF roots exist so DoD network proxies can decrypt
+    /// and inspect TLS: trusting them lets anything holding a WCF-issued
+    /// certificate intercept HTTPS on this machine. Neither belongs on a
+    /// personal computer.
+    pub const fn warning(self) -> Option<&'static str> {
+        match self {
+            Group::Jitc => Some(
+                "JITC is a TEST PKI for interoperability testing. Do not install it into a \
+                 production trust store.",
+            ),
+            Group::Wcf => Some(
+                "WCF is the DoD Web Content Filtering PKI used to decrypt and inspect HTTPS \
+                 on DoD networks. Trusting it lets WCF-issued certificates intercept your TLS \
+                 traffic. Install it only on a machine that sits behind a DoD inspection proxy.",
+            ),
+            Group::Dod | Group::Eca => None,
+        }
+    }
+
     const fn url_const(self) -> &'static str {
         match self {
             Group::Dod => "https://dl.dod.cyber.mil/wp-content/uploads/pki-pke/zip/unclass-certificates_pkcs7_DoD.zip",
@@ -100,6 +121,21 @@ pub struct Bundle {
     pub source: String,
 }
 
+/// Network options for [`Bundle::fetch_group_with`].
+#[derive(Debug, Clone, Default)]
+pub struct FetchOptions {
+    /// Explicit proxy URL (`http://host:port`). When `None`, the standard
+    /// `HTTPS_PROXY` / `ALL_PROXY` environment variables are honored.
+    pub proxy: Option<String>,
+}
+
+/// Largest download or bundle file accepted (DISA's largest is ~250 KB).
+const MAX_ARCHIVE_BYTES: u64 = 64 * 1024 * 1024;
+/// Largest single zip entry, after decompression.
+const MAX_ENTRY_BYTES: u64 = 16 * 1024 * 1024;
+/// Most entries an archive may hold (DISA's have about ten).
+const MAX_ENTRIES: usize = 256;
+
 impl Bundle {
     /// Download and verify the DoD bundle. Convenience wrapper over [`fetch_group`].
     pub fn fetch() -> Result<Bundle> {
@@ -109,33 +145,100 @@ impl Bundle {
     /// Download the latest bundle for `group` from DISA and verify it. Fails
     /// closed on any verification error.
     pub fn fetch_group(group: Group) -> Result<Bundle> {
+        Self::fetch_group_with(group, &FetchOptions::default())
+    }
+
+    /// [`fetch_group`] with explicit network options. Transient failures
+    /// (DNS, connect, timeouts, 5xx) are retried, four attempts in all over
+    /// about ten seconds: some resolvers intermittently fail the CDN name.
+    pub fn fetch_group_with(group: Group, opts: &FetchOptions) -> Result<Bundle> {
         let url = group.url();
-        let resp = ureq::get(url)
+        let mut builder = ureq::AgentBuilder::new()
+            .timeout_connect(std::time::Duration::from_secs(20))
             .timeout(std::time::Duration::from_secs(60))
-            .call()
-            .map_err(|e| Error::Network(e.to_string()))?;
-        let mut raw = Vec::new();
-        resp.into_reader()
-            .take(64 * 1024 * 1024)
-            .read_to_end(&mut raw)?;
-        Self::from_zip_bytes_group(&raw, url, group)
+            .user_agent(concat!("fossroot/", env!("CARGO_PKG_VERSION")));
+        builder = match &opts.proxy {
+            Some(p) => builder.proxy(
+                ureq::Proxy::new(p)
+                    .map_err(|e| Error::Network(format!("invalid proxy {p}: {e}")))?,
+            ),
+            None => builder.try_proxy_from_env(true),
+        };
+        let agent = builder.build();
+
+        let mut last = String::new();
+        const ATTEMPTS: u32 = 4;
+        for attempt in 0..ATTEMPTS {
+            if attempt > 0 {
+                // 1.5 s, 3 s, 4.5 s
+                std::thread::sleep(std::time::Duration::from_millis(1500 * u64::from(attempt)));
+            }
+            match agent.get(url).call() {
+                Ok(resp) => {
+                    let mut raw = Vec::new();
+                    resp.into_reader()
+                        .take(MAX_ARCHIVE_BYTES + 1)
+                        .read_to_end(&mut raw)?;
+                    if raw.len() as u64 > MAX_ARCHIVE_BYTES {
+                        return Err(Error::Network("download exceeds 64 MiB; refusing".into()));
+                    }
+                    return Self::from_zip_bytes_group(&raw, url, group);
+                }
+                // A definitive HTTP answer other than 5xx will not change on retry.
+                Err(ureq::Error::Status(code, _)) if code < 500 => {
+                    return Err(Error::Network(format!("{url}: HTTP {code}")));
+                }
+                Err(e) => last = e.to_string(),
+            }
+        }
+        Err(Error::Network(format!(
+            "{last}\nCould not reach dl.dod.cyber.mil after {ATTEMPTS} attempts. Check your \
+             internet connection and proxy settings."
+        )))
     }
 
     /// Load a bundle from a local file: either the official zip or a bare .p7b.
-    /// The group is inferred from the archive contents.
-    pub fn from_file(path: &std::path::Path) -> Result<Bundle> {
+    ///
+    /// For a zip the group is read from the archive; if `expected` is given and
+    /// differs, this fails rather than silently verifying the wrong group. A
+    /// bare .p7b carries no group, so `expected` (default DoD) decides which
+    /// pins its roots must match.
+    pub fn from_file(path: &std::path::Path, expected: Option<Group>) -> Result<Bundle> {
+        let len = std::fs::metadata(path)?.len();
+        if len > MAX_ARCHIVE_BYTES {
+            return Err(Error::Verify(format!(
+                "{} is {len} bytes; a DISA bundle is well under 64 MiB",
+                path.display()
+            )));
+        }
         let raw = std::fs::read(path)?;
         let source = path.display().to_string();
         if raw.starts_with(b"PK") {
-            Self::from_zip_bytes(&raw, &source)
+            let inferred = infer_group(&raw).ok_or_else(|| {
+                Error::Verify(format!(
+                    "{source}: no DISA bundle .p7b found; expected an \
+                     unclass-certificates_pkcs7_<GROUP>.zip from dl.dod.cyber.mil"
+                ))
+            })?;
+            if let Some(want) = expected {
+                if want != inferred {
+                    return Err(Error::Verify(format!(
+                        "{source} is a {} bundle, but --group {} was requested",
+                        inferred.name(),
+                        want.token()
+                    )));
+                }
+            }
+            Self::from_zip_bytes_group(&raw, &source, inferred)
         } else {
-            Self::from_p7b_bytes(&raw, &source)
+            Self::from_p7b_bytes_group(&raw, &source, expected.unwrap_or(Group::Dod))
         }
     }
 
     /// Parse + verify an official zip, inferring the group from its filenames.
     pub fn from_zip_bytes(raw: &[u8], source: &str) -> Result<Bundle> {
-        let group = infer_group(raw).unwrap_or(Group::Dod);
+        let group = infer_group(raw)
+            .ok_or_else(|| Error::Verify(format!("{source}: cannot tell which bundle group")))?;
         Self::from_zip_bytes_group(raw, source, group)
     }
 
@@ -143,51 +246,70 @@ impl Bundle {
     /// manifest) for a known `group`.
     ///
     /// Trust flow: the CMS manifest is verified to a pinned DoD root (DISA signs
-    /// every group's manifest with a DoD PKE credential), the main certificate
-    /// file's SHA-256 is checked against that signed manifest, and finally every
-    /// certificate is verified to chain to a self-issued root inside the (now
-    /// manifest-vouched) bundle.
+    /// every group's manifest with a DoD PKI credential), the main certificate
+    /// file's SHA-256 is checked against that signed manifest, the file name
+    /// (covered by the manifest) must name `group`, and finally every
+    /// certificate must chain to a root pinned for `group`.
     pub fn from_zip_bytes_group(raw: &[u8], source: &str, group: Group) -> Result<Bundle> {
         let zip_sha256 = hex(&Sha256::digest(raw));
         let mut zip =
             zip::ZipArchive::new(Cursor::new(raw)).map_err(|e| Error::Zip(e.to_string()))?;
+        if zip.len() > MAX_ENTRIES {
+            return Err(Error::Zip(format!("archive has {} entries", zip.len())));
+        }
 
-        let mut p7b_name = None;
-        let mut manifest_name = None;
+        let mut p7b_names = Vec::new();
+        let mut manifest_names = Vec::new();
         for i in 0..zip.len() {
             let name = zip
                 .by_index(i)
                 .map_err(|e| Error::Zip(e.to_string()))?
                 .name()
+                .map_err(|e| Error::Zip(e.to_string()))?
                 .to_string();
             let base = name.rsplit('/').next().unwrap_or(&name).to_string();
             if is_main_p7b(&base) {
-                p7b_name = Some(name.clone());
+                p7b_names.push(name.clone());
             }
             if base.to_lowercase().ends_with(".sha256") {
-                manifest_name = Some(name.clone());
+                manifest_names.push(name.clone());
             }
         }
-        let p7b_name = p7b_name.ok_or_else(|| Error::MissingFile("main bundle .p7b".into()))?;
-        let manifest_name = manifest_name.ok_or_else(|| Error::MissingFile("*.sha256".into()))?;
+        let p7b_name = exactly_one(p7b_names, "main bundle .p7b")?;
+        let manifest_name = exactly_one(manifest_names, "*.sha256 manifest")?;
 
         let read_entry =
             |zip: &mut zip::ZipArchive<Cursor<&[u8]>>, name: &str| -> Result<Vec<u8>> {
                 let mut buf = Vec::new();
                 zip.by_name(name)
                     .map_err(|e| Error::Zip(e.to_string()))?
+                    .take(MAX_ENTRY_BYTES + 1)
                     .read_to_end(&mut buf)?;
+                if buf.len() as u64 > MAX_ENTRY_BYTES {
+                    return Err(Error::Zip(format!("{name} decompresses past 16 MiB")));
+                }
                 Ok(buf)
             };
         let p7b_bytes = read_entry(&mut zip, &p7b_name)?;
         let manifest_bytes = read_entry(&mut zip, &manifest_name)?;
 
+        let p7b_base = p7b_name.rsplit('/').next().unwrap_or(&p7b_name);
+        if !p7b_base
+            .to_lowercase()
+            .contains(&format!("_{}", group.slug().to_lowercase()))
+        {
+            return Err(Error::Verify(format!(
+                "{p7b_base} is not a {} bundle",
+                group.name()
+            )));
+        }
+
         let certs = parse_p7b(&p7b_bytes)?;
+        require_nonempty(&certs)?;
 
         // Verify the CMS-signed manifest (anchored to a pinned DoD root), then
         // the p7b's checksum against it.
         let manifest: Manifest = verify::verify_manifest(&manifest_bytes, &certs)?;
-        let p7b_base = p7b_name.rsplit('/').next().unwrap_or(&p7b_name);
         let expected = manifest
             .checksums
             .iter()
@@ -201,43 +323,71 @@ impl Bundle {
             )));
         }
 
-        // With the bundle manifest-anchored, require only internal chain
-        // consistency — each group's own roots are vouched for transitively.
-        let roots = verify::verify_chains_internal(&certs)?;
+        let roots = verify::verify_chains_pinned(&certs, group)?;
         Ok(Bundle {
             group,
             version: parse_version(&p7b_name).unwrap_or_else(|| "unknown".into()),
             zip_sha256,
-            certs: certs.clone(),
-            verify: VerifyReport {
-                anchored_roots: roots,
-                chained_ok: certs.len(),
-                manifest_signed: true,
-                manifest_signer: Some(manifest.signer),
-            },
+            verify: chained_report(&certs, roots, Some(manifest.signer)),
+            certs,
             source: source.to_string(),
         })
     }
 
-    /// Parse + verify a bare `.p7b` (no signed manifest available). Without a
-    /// manifest to anchor the bundle, every chain must terminate at a pinned DoD
-    /// root — so this path only accepts the DoD group.
+    /// Parse + verify a bare DoD `.p7b` (no signed manifest available): every
+    /// chain must terminate at a pinned DoD root.
     pub fn from_p7b_bytes(raw: &[u8], source: &str) -> Result<Bundle> {
+        Self::from_p7b_bytes_group(raw, source, Group::Dod)
+    }
+
+    /// Parse + verify a bare `.p7b` for `group`: every chain must terminate at
+    /// a root pinned for that group.
+    pub fn from_p7b_bytes_group(raw: &[u8], source: &str, group: Group) -> Result<Bundle> {
         let certs = parse_p7b(raw)?;
-        let roots = verify::verify_chains_pinned(&certs)?;
+        require_nonempty(&certs)?;
+        let roots = verify::verify_chains_pinned(&certs, group)?;
         Ok(Bundle {
-            group: Group::Dod,
+            group,
             version: parse_version(source).unwrap_or_else(|| "unknown".into()),
             zip_sha256: String::new(),
-            certs: certs.clone(),
-            verify: VerifyReport {
-                anchored_roots: roots,
-                chained_ok: certs.len(),
-                manifest_signed: false,
-                manifest_signer: None,
-            },
+            verify: chained_report(&certs, roots, None),
+            certs,
             source: source.to_string(),
         })
+    }
+}
+
+fn chained_report(certs: &[CertInfo], roots: Vec<String>, signer: Option<String>) -> VerifyReport {
+    VerifyReport {
+        anchored_roots: roots,
+        chained_ok: certs.len(),
+        manifest_signed: signer.is_some(),
+        manifest_signer: signer,
+        roots_pinned: true,
+    }
+}
+
+/// A bundle must deliver at least one pinned root and one intermediate. An
+/// empty or roots-only "bundle" would verify trivially and then make every
+/// installed CA look stale.
+fn require_nonempty(certs: &[CertInfo]) -> Result<()> {
+    if !certs.iter().any(|c| c.is_self_issued) || !certs.iter().any(|c| !c.is_self_issued) {
+        return Err(Error::Verify(format!(
+            "bundle has {} certificates but needs at least one root and one intermediate CA",
+            certs.len()
+        )));
+    }
+    Ok(())
+}
+
+fn exactly_one(mut names: Vec<String>, what: &str) -> Result<String> {
+    match names.len() {
+        0 => Err(Error::MissingFile(what.into())),
+        1 => Ok(names.remove(0)),
+        n => Err(Error::Verify(format!(
+            "archive has {n} candidates for the {what} ({}); refusing to guess",
+            names.join(", ")
+        ))),
     }
 }
 
@@ -260,11 +410,11 @@ fn is_main_p7b(base: &str) -> bool {
 fn infer_group(raw: &[u8]) -> Option<Group> {
     let mut zip = zip::ZipArchive::new(Cursor::new(raw)).ok()?;
     for i in 0..zip.len() {
-        let name = zip.by_index(i).ok()?.name().to_lowercase();
+        let name = zip.by_index(i).ok()?.name().ok()?.to_lowercase();
         let base = name.rsplit('/').next().unwrap_or(&name);
         if is_main_p7b(base) {
             for g in Group::ALL {
-                if base.contains(&g.slug().to_lowercase()) {
+                if base.contains(&format!("_{}", g.slug().to_lowercase())) {
                     return Some(g);
                 }
             }
