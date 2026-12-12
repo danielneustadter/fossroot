@@ -30,7 +30,7 @@ serde = { version = "1", features = ["derive"] }
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.58", features = [
+windows = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_Security",
     "Win32_Security_Cryptography",
