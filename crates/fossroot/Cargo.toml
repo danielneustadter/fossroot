@@ -21,7 +21,7 @@ required-features = ["cli-bin"]
 fossroot-core = { path = "../fossroot-core" }
 clap = { version = "4", features = ["derive"] }
 clap_complete = "4"
-clap_mangen = "0.2"
+clap_mangen = "0.3"
 serde_json = "1"
 chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
 eframe = "0.29"
