@@ -35,7 +35,7 @@
         rec {
           fossroot = pkgs.rustPlatform.buildRustPackage {
             pname = "fossroot";
-            version = "0.4.0";
+            version = "0.4.1";
             src = self;
             cargoLock.lockFile = ./Cargo.lock;
             # Only the main binary: fossroot-cli is a Windows-only

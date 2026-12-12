@@ -6,6 +6,11 @@ All notable changes to Fossroot. The format follows
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-12
+
+A bug-fix release for macOS and Linux trust stores. Windows behaviour is
+unchanged.
+
 ### Fixed
 - **macOS: a root whose trust step failed is now repaired.** A root CA that
   made it into the keychain but whose "always trust" settings could not be
@@ -193,6 +198,8 @@ binary, three operating systems, native packages for each.
   remove, export; Windows, macOS, and Linux trust-store backends; egui GUI
   and CLI in one binary.
 
+[Unreleased]: https://github.com/danielneustadter/fossroot/compare/v0.4.1...HEAD
+[0.4.1]: https://github.com/danielneustadter/fossroot/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/danielneustadter/fossroot/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/danielneustadter/fossroot/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/danielneustadter/fossroot/compare/v0.1.0...v0.2.0
