@@ -5,15 +5,18 @@
 //! for the per-user case ([`Location::CurrentUser`]) and the system keychain
 //! for the machine-wide case ([`Location::LocalMachine`], which requires admin).
 //!
-//! Presence in the keychain is what counts as "installed", matching the
-//! Windows and Linux backends. Both logical stores map to the same keychain; a
-//! listed certificate is classified as ROOT or CA by whether it is self-issued,
-//! so the shared [`crate::diff`] logic still works. Roots additionally carry
-//! explicit "trust as root" settings, applied at add time and stripped again at
-//! remove time; intermediates are trusted transitively once their root is and
-//! carry no settings of their own.
+//! Both logical stores map to the same keychain; a listed certificate is
+//! classified as ROOT or CA by whether it is self-issued, so the shared
+//! [`crate::diff`] logic still works. An intermediate counts as "installed"
+//! once it is in the keychain: it is trusted transitively through its root and
+//! carries no settings of its own. A root counts as installed only when it is
+//! in the keychain *and* has trust settings in the matching domain (user for
+//! the login keychain, admin for the System keychain). A root whose
+//! trust-settings step failed is present but untrusted, so it is reported
+//! missing and the next `install` repairs it (re-adding is idempotent). Trust
+//! settings are applied at add time and stripped again at remove time.
 //!
-//! Enumeration and removal therefore operate on the *keychain itself*
+//! Enumeration and removal operate on the *keychain itself*
 //! (`SecItemCopyMatching` scoped to the target keychain), never on
 //! `SecTrustSettingsCopyCertificates`. Trust-settings enumeration only yields
 //! certificates that carry explicit settings — which intermediates never have —
@@ -27,7 +30,7 @@ use security_framework::certificate::SecCertificate;
 use security_framework::item::{ItemClass, ItemSearchOptions, Limit, Reference, SearchResult};
 use security_framework::os::macos::keychain::SecKeychain;
 use security_framework::trust_settings::{Domain, TrustSettings};
-use security_framework_sys::base::{errSecItemNotFound, SecCertificateRef};
+use security_framework_sys::base::{errSecDuplicateItem, errSecItemNotFound, SecCertificateRef};
 use security_framework_sys::trust_settings::SecTrustSettingsDomain;
 
 use crate::certs::CertInfo;
@@ -90,15 +93,36 @@ fn keychain_certificates(keychain: &SecKeychain) -> Result<Vec<SecCertificate>> 
         .collect())
 }
 
+/// SHA-1 thumbprints of every certificate with explicit trust settings in
+/// `domain`. Used only to decide whether a keychain root is actually trusted;
+/// the detached references this enumeration yields are never deleted (see the
+/// module docs).
+fn trusted_sha1s(domain: Domain) -> Result<Vec<[u8; 20]>> {
+    let settings = TrustSettings::new(domain)
+        .iter()
+        .map_err(|e| Error::Store(format!("read trust settings: {e}")))?;
+    Ok(settings
+        .filter_map(|cert| CertInfo::from_der(&cert.to_der()).ok())
+        .map(|info| info.sha1)
+        .collect())
+}
+
 impl TrustStore for MacStore {
     fn list(&self, store: SystemStore) -> Result<Vec<InstalledCert>> {
         let keychain = keychain_for(store.location)?;
+        let trusted = match store.kind {
+            StoreKind::Root => trusted_sha1s(domain_for(store.location))?,
+            StoreKind::Ca => Vec::new(),
+        };
         let mut out = Vec::new();
         for cert in keychain_certificates(&keychain)? {
             let der = cert.to_der();
             if let Ok(info) = CertInfo::from_der(&der) {
                 let matches = match store.kind {
-                    StoreKind::Root => info.is_self_issued,
+                    // A root without trust settings is in the keychain but not
+                    // trusted (its trust step failed or was undone): report it
+                    // missing so `install` re-applies the settings.
+                    StoreKind::Root => info.is_self_issued && trusted.contains(&info.sha1),
                     StoreKind::Ca => !info.is_self_issued,
                 };
                 if matches {
@@ -117,10 +141,11 @@ impl TrustStore for MacStore {
         let cert =
             SecCertificate::from_der(der).map_err(|e| Error::Store(format!("parse cert: {e}")))?;
         let keychain = keychain_for(store.location)?;
-        // Import into the keychain (idempotent — ignore "already exists").
+        // Import into the keychain. Idempotent: a certificate that is already
+        // there (errSecDuplicateItem) still gets its trust settings below,
+        // which is how `install` repairs a root whose earlier trust step failed.
         if let Err(e) = cert.add_to_keychain(Some(keychain)) {
-            let msg = e.to_string();
-            if !msg.contains("already") {
+            if e.code() != errSecDuplicateItem {
                 return Err(Error::Store(format!("add to keychain: {e}")));
             }
         }
